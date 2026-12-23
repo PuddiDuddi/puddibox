@@ -24,6 +24,8 @@ export interface ReviewChange {
   /** Relative to the project, "/" separated. Written by the launcher, names come from the agent. */
   path: string;
   detail: string;
+  /** Why Windows would run it; from newer launchers. */
+  reason?: string;
 }
 
 export interface LastReview {
@@ -57,6 +59,8 @@ export interface SessionInfo {
   /** Host path of /workspace, if wslc reports it. Display only, not trusted for decisions. */
   projectPath?: string;
   startedAt?: Date;
+  /** Windows Sandbox mode of the session (label puddibox.wsb), if the launcher set it. */
+  wsb?: 'None' | 'Headless' | 'Gui';
   agentContainer: string;
   apiContainer?: string;
   egressContainer?: string;

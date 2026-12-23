@@ -1,6 +1,8 @@
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { DOMAIN_RE, getExtraDomains, setExtraDomains } from './allowlist';
+import { refreshDock } from './dock/view';
+import { getWsbMode } from './wsbMode';
 import { currentProjectPath, getProjectStatus, launcherPath } from './launcher';
 import { buildScriptPath, runLauncher, runScriptInTerminal } from './terminal';
 import { SessionInfo, SessionWatcher } from './types';
@@ -75,6 +77,8 @@ async function start(ctx: vscode.ExtensionContext, watcher: SessionWatcher, kind
   if (kind === 'shell') args.push('-Shell');
   const extra = getExtraDomains(ctx, project);
   if (extra.length) args.push('-AllowDomain', extra.join(','));
+  const wsb = getWsbMode(ctx, project);
+  if (wsb !== 'None') args.push('-WindowsSandbox', wsb);
   const title = kind === 'bypass' ? `Claude (bypass): ${name}` : kind === 'shell' ? `Sandbox shell: ${name}` : `Claude: ${name}`;
   await runLauncher(args, title);
 }
@@ -164,6 +168,7 @@ async function editAllowlist(ctx: vscode.ExtensionContext): Promise<void> {
   });
   if (value === undefined) return;
   await setExtraDomains(ctx, project, value.split(','));
+  refreshDock();
   void vscode.window.showInformationMessage('puddibox: extra domains saved. They apply from the next start.');
 }
 

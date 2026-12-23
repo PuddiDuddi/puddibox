@@ -6,6 +6,7 @@
 #   VSCODE_READONLY=1       /workspace/.vscode must be read-only
 #   CLAUDE_DIR_READONLY=1   /workspace/.claude must be read-only
 #   EGRESS_MODE=proxy       verify proxy-only egress (default); "none" skips the check
+#   WINQ=1                  Windows Sandbox queue: /run/winq writable, /run/wsb-out read-only
 set -euo pipefail
 
 fail() { echo "sandbox: FAIL, $1" >&2; exit 1; }
@@ -31,6 +32,17 @@ check_ro() {
 [ "${GIT_READONLY:-1}" = "1" ] && check_ro /workspace/.git
 [ "${VSCODE_READONLY:-1}" = "1" ] && check_ro /workspace/.vscode
 [ "${CLAUDE_DIR_READONLY:-1}" = "1" ] && check_ro /workspace/.claude
+
+# 2b. Windows Sandbox queue. The sandbox output must not be writable by the agent: the launcher
+#     and the user read it as results of the sandbox, not as agent files.
+if [ "${WINQ:-0}" = "1" ]; then
+  check_ro /run/wsb-out
+  for d in /run/winq /run/winq/req /run/winq/res /run/winq/files; do
+    [ -d "$d" ] || fail "$d is missing (the launcher should mount it)"
+    touch "$d/.sandbox-rw-probe" 2>/dev/null || fail "$d is not writable"
+    rm -f "$d/.sandbox-rw-probe"
+  done
+fi
 
 # 3. Volumes are created root-owned, and a new volume gets a copy of the image content at its
 #    mount point. Hand every file and folder in them to the agent user. Only regular files and

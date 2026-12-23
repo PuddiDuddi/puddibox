@@ -7,6 +7,8 @@ import { ProxyState, readProxyUsage } from './proxy';
 const STORE_KEY = 'puddibox.usage.last';
 const TICK_MS = 60 * 1000;
 const RETRY_AFTER_MAX_MS = 6 * 60 * 60 * 1000;
+// Automatic reads of the Windows login: at start, then at most this often.
+const LOGIN_EVERY_MS = 5 * 60 * 1000;
 
 function isWindow(v: unknown): boolean {
   if (!v || typeof v !== 'object') return false;
@@ -33,7 +35,11 @@ export function registerUsage(ctx: vscode.ExtensionContext, watcher: SessionWatc
   let loginError: LoginError | undefined;
   let retryAfterAt = 0;
   let proxyState: ProxyState = 'no-session';
+  let lastLoginTry = 0;
   let busy = false;
+  // A refresh asked for while one runs (e.g. the first session list arrives during the start-up
+  // read) runs right after it, instead of waiting for the next 60 s tick.
+  let pending: 'auto' | 'manual' | undefined;
 
   const cfg = (): vscode.WorkspaceConfiguration => vscode.workspace.getConfiguration('puddibox.usage');
   const tokenSessionRunning = (): boolean => watcher.sessions.some((s) => s.running && s.auth === 'token' && s.apiContainer);
@@ -62,15 +68,22 @@ export function registerUsage(ctx: vscode.ExtensionContext, watcher: SessionWatc
   }
 
   async function refresh(manual: boolean): Promise<void> {
-    if (busy || !cfg().get<boolean>('enabled', true)) return;
+    if (!cfg().get<boolean>('enabled', true)) return;
+    if (busy) {
+      if (manual || !pending) pending = manual ? 'manual' : 'auto';
+      return;
+    }
     busy = true;
     try {
       const proxy = await readProxyUsage(watcher.sessions);
       proxyState = proxy.state;
       if (proxy.snapshot) store(proxy.snapshot);
       const liveC = !!last && last.source === 'api-proxy' && Date.now() - last.observedAt < FRESH_MS && tokenSessionRunning();
-      // Fallback to the Windows login: only on a click, and only without live api-proxy data.
-      if (manual && !liveC && Date.now() >= retryAfterAt) {
+      // Fallback to the Windows login, only without live api-proxy data: on a click, or
+      // automatically every LOGIN_EVERY_MS when the setting allows it.
+      const auto = cfg().get<boolean>('autoReadLogin', false) && Date.now() - lastLoginTry >= LOGIN_EVERY_MS;
+      if ((manual || auto) && !liveC && Date.now() >= retryAfterAt) {
+        lastLoginTry = Date.now();
         const r = await fetchLoginUsage();
         if (r.ok) {
           loginError = undefined;
@@ -87,6 +100,11 @@ export function registerUsage(ctx: vscode.ExtensionContext, watcher: SessionWatc
     } finally {
       busy = false;
       render();
+      if (pending) {
+        const again = pending === 'manual';
+        pending = undefined;
+        void refresh(again);
+      }
     }
   }
 

@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 import { currentProjectPath, getProjectStatus, launcherPath, onDidRefreshStatus, statusError } from './launcher';
+import { openAlerts } from './reviewState';
 import { ProjectStatus, SessionInfo, SessionWatcher } from './types';
 
 /** Escapes text from containers or paths for a MarkdownString. */
@@ -10,7 +11,7 @@ function esc(s: string): string {
 export function registerSessionIndicator(ctx: vscode.ExtensionContext, watcher: SessionWatcher): void {
   const item = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 50);
   item.name = 'puddibox sandbox';
-  item.command = 'puddibox.sessionIndicatorMenu';
+  item.command = 'puddibox.toggleDock';
   let status: ProjectStatus | null = null;
   let known = false; // a status lookup has finished at least once
   let seq = 0;
@@ -49,8 +50,10 @@ export function registerSessionIndicator(ctx: vscode.ExtensionContext, watcher: 
       else text = '$(vm-running) sandbox';
     }
     // The launcher keeps the review file while a session runs; it means "not reviewed" only after.
-    const review = status.reviewPending && !s;
-    if (review) { text += ' $(report)'; warn = true; }
+    const pending = status.reviewPending && !s;
+    const alerts = s ? 0 : openAlerts(ctx, status.project, status.lastReview).length;
+    const review = pending || alerts > 0;
+    if (review) { text += alerts ? ` $(report) ${alerts}` : ' $(report)'; warn = true; }
     if (others > 0) text += ` +${others}`;
     item.text = text;
     item.backgroundColor = warn ? new vscode.ThemeColor('statusBarItem.warningBackground') : undefined;
@@ -59,8 +62,10 @@ export function registerSessionIndicator(ctx: vscode.ExtensionContext, watcher: 
     tip.appendMarkdown(s
       ? `Session: ${s.mode}, auth: ${s.auth}, container ${esc(s.agentContainer)}\n\n`
       : 'No running session.\n\n');
-    if (review) tip.appendMarkdown('$(report) Files to review from the last session.\n\n');
-    if (others > 0) tip.appendMarkdown(`${others} other running sandbox(es).`);
+    if (alerts) tip.appendMarkdown(`$(report) ${alerts} alert(s): the agent created files that Windows would run. See the dock.\n\n`);
+    else if (pending) tip.appendMarkdown('$(report) A previous session ended without a review.\n\n');
+    if (others > 0) tip.appendMarkdown(`${others} other running sandbox(es).\n\n`);
+    tip.appendMarkdown('*Click to show or hide the puddibox dock*');
     item.tooltip = tip;
     item.show();
   }
@@ -83,45 +88,8 @@ export function registerSessionIndicator(ctx: vscode.ExtensionContext, watcher: 
     render();
   }
 
-  async function menu(): Promise<void> {
-    const items: (vscode.QuickPickItem & { command: string })[] = [];
-    if (current && current.running) {
-      items.push({ label: 'Stop sandbox', command: 'puddibox.stop' });
-      items.push({ label: 'Open shell', command: 'puddibox.shell' });
-    } else {
-      items.push({ label: 'Start Claude', command: 'puddibox.start' });
-      items.push({ label: 'Start Claude (bypass)', command: 'puddibox.startBypass' });
-      items.push({ label: 'Open shell', command: 'puddibox.shell' });
-    }
-    items.push({ label: 'All sandbox sessions', command: 'puddibox.showSessions' });
-    items.push({ label: 'Refresh', command: 'puddibox.refresh' });
-    const pick = await vscode.window.showQuickPick(items, { placeHolder: 'puddibox sandbox' });
-    if (pick) await vscode.commands.executeCommand(pick.command);
-  }
-
-  // Count of all running sandboxes, next to the usage bars (right side, left of priority 200).
-  const crab = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 201);
-  crab.name = 'puddibox sandbox count';
-  crab.command = 'puddibox.showSessions';
-  function renderCrab(): void {
-    const running = watcher.sessions.filter((x) => x.running);
-    crab.text = `$(vm-active) ${running.length}`;
-    crab.color = running.length ? undefined : new vscode.ThemeColor('disabledForeground');
-    const tip = new vscode.MarkdownString(undefined, true);
-    tip.isTrusted = false;
-    tip.appendMarkdown(running.length ? `**${running.length} running sandbox(es)**\n\n` : '**No running sandbox**\n\n');
-    for (const x of running) tip.appendMarkdown(`- ${esc(x.id)}: ${x.mode}, ${x.auth}\n`);
-    tip.appendMarkdown('\n*Click for all sessions*');
-    crab.tooltip = tip;
-    crab.show();
-  }
-  renderCrab();
-
   ctx.subscriptions.push(
     item,
-    crab,
-    watcher.onDidChange(renderCrab),
-    vscode.commands.registerCommand('puddibox.sessionIndicatorMenu', () => menu()),
     // After a session ends the launcher still removes the proxies and runs the review, then
     // deletes the review file. Read the status again a few times so "pending review" clears.
     watcher.onDidChange(() => {

@@ -1,8 +1,8 @@
 import * as vscode from 'vscode';
 import { registerCommands } from './commands';
+import { registerDock } from './dock/view';
 import { registerSessionIndicator } from './sessionIndicator';
 import { createSessionWatcher } from './sessions';
-import { registerTree } from './tree';
 import { registerUsage } from './usage';
 
 export function activate(context: vscode.ExtensionContext): void {
@@ -11,7 +11,7 @@ export function activate(context: vscode.ExtensionContext): void {
   registerSessionIndicator(context, watcher);
   registerUsage(context, watcher);
   registerCommands(context, watcher);
-  registerTree(context, watcher);
+  registerDock(context, watcher);
   void watcher.refresh();
 }
 

@@ -6,8 +6,8 @@
 
 puddibox runs [Claude Code](https://code.claude.com) for a Windows project folder inside an
 isolated WSL container (`wslc.exe`). VS Code stays on Windows and sees the same files.
-You start a session with `Ctrl+Alt+C`. The puddibox VS Code extension shows the running sandboxes and
-your subscription usage in the status bar.
+You start a session with `Ctrl+Alt+C`. The puddibox VS Code extension has a dock to control the
+sandbox, and shows your subscription usage in the status bar.
 
 The setup is made for **Python projects**: the agent image contains uv and Python 3.12/3.13, and the
 allowlist has PyPI. See [Python and uv](#python-and-uv) and [Other languages](#other-languages).
@@ -23,6 +23,7 @@ allowlist has PyPI. See [Python and uv](#python-and-uv) and [Other languages](#o
 - [Login: token mode and /login](#login-token-mode-and-login)
 - [VS Code extension](#vs-code-extension)
 - [Daily use](#daily-use)
+- [Windows Sandbox (experimental)](#windows-sandbox-experimental)
 - [Post-session review](#post-session-review)
 - [Limitations: read this first](#limitations-read-this-first)
 - [Domain allowlist](#domain-allowlist)
@@ -93,7 +94,9 @@ allowlist has PyPI. See [Python and uv](#python-and-uv) and [Other languages](#o
 - Windows Terminal (`wt.exe`). The VS Code tasks open sessions in it.
 - VS Code (optional, for the extension or the tasks and shortcuts).
 - Git for Windows 2.38 or later (for `safe.bareRepository`).
-- Node.js 20 or later (optional, only to build the VS Code extension).
+- Node.js 20 or later (optional, only to build the VS Code extension). The extension needs VS Code 1.150 or later.
+- For the experimental Windows Sandbox mode (optional): Windows 11 24H2 or later with the
+  **Windows Sandbox** feature and the `wsb` command.
 - For token mode: a Claude Pro, Max, Team or Enterprise subscription.
 
 ## Installation
@@ -251,20 +254,25 @@ Then run **Developer: Reload Window**. If the kit is not in `%USERPROFILE%\puddi
 
 What the extension gives you:
 
+- **Dock** in the Secondary Side Bar (`Ctrl+Alt+P`): start and stop sessions, sandboxes of other
+  projects, alerts from the last review, Windows Sandbox mode, project volumes, token, extra egress
+  domains, and image rebuild.
 - **Status bar, left**: the session of the current project (`sandbox`, `sandbox: bypass`, `sandbox: shell`),
-  a mark for a pending review, and `+N` for sandboxes of other projects. A click opens a menu.
-- **Status bar, right**: `$(vm-active) N` running sandboxes, then the 5-hour and 7-day subscription usage.
-- **Sidebar panel**: sessions with **Stop** and **Kill now**, project volumes, token, images (rebuild),
-  extra egress domains for the project, and the last review with diffs.
+  the number of open alerts, and `+N` for sandboxes of other projects. A click shows or hides the dock.
+- **Status bar, right**: the 5-hour and 7-day subscription usage.
 - **Commands**: `Ctrl+Alt+C` (Claude), `Ctrl+Alt+Shift+C` (bypass, after a confirmation), and the
   `puddibox` category in the Command Palette.
 
 Usage comes from the `api-proxy` log in token mode: the proxy writes the values of the
-`anthropic-ratelimit-unified-*` response headers. Without fresh sandbox data, a click on the usage item
-reads usage one time with the Windows Claude Code login. A `$(account)` mark shows that source. See
+`anthropic-ratelimit-unified-*` response headers. Without fresh sandbox data, a click on the usage item reads
+usage one time with the Windows Claude Code login. For this the extension reads the login token in
+`~/.claude/.credentials.json`, which has full access to your Claude account, and sends it only to
+Anthropic. By default this never happens in the background. To update usage automatically, at most every
+5 minutes, set `puddibox.usage.autoReadLogin` to `true` in your user settings. A `$(account)` mark
+shows that source. See
 [vscext/README.md](vscext/README.md) for all details.
 
-The extension reads no settings or files from the workspace, never touches the `setup-token` token,
+The extension uses no settings from the workspace, never touches the `setup-token` token,
 and warns when the launcher is inside a project folder with a running sandbox.
 
 ## Daily use
@@ -295,7 +303,10 @@ claude-box.ps1 -Continue                   # continue the last conversation
 claude-box.ps1 -Resume                     # pick a conversation to resume
 claude-box.ps1 -ClaudeArgs '--model opus --append-system-prompt "be brief"'
 claude-box.ps1 -Pause                      # in a separate window: wait for Enter if there is something to read
-claude-box.ps1 -Status [-Json]             # project id, container and volume names, token, review; changes nothing
+claude-box.ps1 -Status [-Json]             # project id, container and volume names, token, review, Windows Sandbox; changes nothing
+claude-box.ps1 -Timing                     # print the time of each start step
+claude-box.ps1 -WindowsSandbox Headless    # experimental: the agent can run Windows commands (None, Headless, Gui)
+claude-box.ps1 -TestWindowsSandbox         # start a Windows Sandbox, run a test command, stop it
 claude-box.ps1 -SetToken                   # store a "claude setup-token" token (token mode)
 claude-box.ps1 -RemoveToken                # delete the stored token
 claude-box.ps1 -NoToken                    # this session only: /login mode
@@ -309,23 +320,101 @@ These options make the isolation weaker. Use them only after a conscious decisio
 | `-ClaudeDirWritable` | the project `.claude/` is writable | The agent can add hooks that run when you start Claude Code for this project on Windows. |
 | `-ConfigVolume claude-config` | one login and shared settings for all projects | One project can add hooks for all projects and read their conversation history. |
 | `-AllowDomain <domain>` | an extra domain on the allowlist | Each domain is a new exfiltration channel. |
+| `-WindowsSandbox Headless` or `Gui` | the agent can run commands in a Windows VM | Experimental. The launcher on the host processes requests from the agent. See the next section. |
+
+## Windows Sandbox (experimental)
+
+> **Experimental.** This feature is new and has had little testing. It is off by default. Commands,
+> folders and behavior can change. If you do not need Windows, do not turn it on.
+
+[Windows Sandbox](https://learn.microsoft.com/en-us/windows/security/application-security/application-isolation/windows-sandbox/)
+is a disposable Windows virtual machine. Use it when a project must run something on Windows: Windows
+tests, an `.exe`, or a Windows-only library. The agent stays in its Linux container and sends commands
+to the Windows machine with `winrun`.
+
+### Turn it on
+
+In the dock, select **No window** or **With desktop** under **Windows Sandbox**. The mode is per
+project and applies from the next session. Or start the launcher yourself:
+
+```powershell
+claude-box.ps1 -TestWindowsSandbox         # check first that Windows Sandbox works on this computer
+claude-box.ps1 -WindowsSandbox Headless    # no window; commands run as nt authority\system
+claude-box.ps1 -WindowsSandbox Gui         # opens a desktop window; commands run in its user session
+```
+
+The machine starts at the first `winrun`, not at the start of the session. It stops when the session ends.
+
+### How the agent runs commands
+
+```bash
+winrun [--no-sync] [--cwd <subfolder>] [--timeout <seconds>] -- <command>
+winrun -- "dir /b & whoami"
+winrun --cwd tests --timeout 900 -- "python -m pytest -q"
+```
+
+- `cmd.exe` in the Windows machine runs the command. `winrun` prints the output and returns the exit
+  code. Exit code 125 means that the launcher refused the request or an error occurred.
+- Before each command the launcher copies the project to `C:\work`, without `.venv` and `node_modules`.
+  The next copy discards changes in `C:\work`. `--no-sync` uses the previous copy.
+- The timeout is 1 to 3600 seconds (default 600). After a timeout the launcher stops the machine, and
+  the next command starts a new one.
+- Commands run one at a time. A command can have 8192 characters.
+- The launcher tells Claude about `winrun` with `--append-system-prompt`.
+
+| In the Windows machine | On the host | In the agent container |
+| --- | --- | --- |
+| `C:\project` (read-only) | the project folder | `/workspace` |
+| `C:\work` | only in the machine: the copy where commands run | |
+| `C:\out` (writable) | `%USERPROFILE%\puddibox\state\<project>\wsb-out` | `/run/wsb-out` (read-only) |
+| `C:\files` (read-only) | `%USERPROFILE%\puddibox\state\<project>\winq\files` | `/run/winq/files` (writable) |
+| `C:\tools` (read-only) | `%USERPROFILE%\puddibox\wintools`, if it exists | |
+
+The machine has no network, so `pip install` and `winget` do not work. Put tools (for example a portable
+Python or `uv.exe`) in `wintools`, and packages in `/run/winq/files`. The launcher empties the queue and
+output folders at the start of each session.
+
+### Security
+
+- Only the launcher uses `wsb.exe`. The agent writes requests as JSON files to a queue folder. The
+  launcher validates each request and does not run an invalid one.
+- The launcher never runs agent text in a shell on the host. It gives the command to `wsb.exe` as one
+  quoted argument.
+- Network, vGPU, clipboard, printer, microphone and camera are off in the machine.
+- Agent code has administrator rights in the machine. It can read the full project folder, including
+  `.env` files and `.git`.
+- Code in the machine writes `wsb-out`. Treat these files as files from the agent: do not run them on
+  Windows before you check them. They are not part of the post-session review.
+
+### Known limits
+
+- Only one Windows Sandbox can run on a computer. A second project gets an error. A sandbox that you
+  started yourself also blocks `winrun`.
+- `Gui` mode needs the signed-in desktop window. If it is not there, the command fails; the launcher does
+  not change to the system account.
+- A single unbalanced `)` in a command can break it, because the launcher puts the command in parentheses.
+- If the launcher window is closed during a session, the machine keeps running until the next start with
+  `-WindowsSandbox`.
 
 ## Post-session review
 
-The sandbox cannot stop the agent from writing files in `/workspace`. Some of these files are
-executed or trusted by Windows tools. The launcher records them before the session and shows every
-difference after it (`+ added`, `~ changed`, `- removed`):
+The sandbox cannot stop the agent from writing files in `/workspace`. Windows can run or trust some of
+these files before you read them. The launcher records them before the session. After it, the launcher
+shows an alert, with the reason, for each one that is new or changed:
 
-- every `.git` (also nested), `.vscode`, `.claude`, `.devcontainer`, `.github`, `*.code-workspace`, `.env*`;
-- `conftest.py`, `setup.py`, `noxfile.py`, `sitecustomize.py`, `pyproject.toml`, `setup.cfg`, `uv.lock`,
-  `requirements*.txt`, `tox.ini`, `mypy.ini`, `pylintrc`, `.pre-commit-config.yaml`, `Makefile`,
-  `package.json`, `CLAUDE.md`;
-- `.pth`, `.pyc`, `.bat`, `.cmd`, `.exe`, `.dll`, `.ps1`, `.lnk` and other executable files;
+- every `.git` (also nested), `.vscode`, `.claude`, `*.code-workspace`, `.env*`;
+- `sitecustomize.py`, `usercustomize.py`, `.pth`, `.pyc`;
+- `.bat`, `.cmd`, `.exe`, `.dll`, `.ps1`, `.lnk` and other executable files;
 - every link (symlink, junction), because on Windows it can point outside the project;
 - in the root `.git`: `config`, `hooks/`, `info/`.
 
+**The review does not show ordinary project files, also when Windows tools execute them.** Examples are
+`conftest.py`, `setup.py`, `pyproject.toml`, `package.json`, `Makefile`, `.pre-commit-config.yaml`,
+`.github/` and `.devcontainer/`. Earlier versions listed them. Read them in the git diff before you run
+tests, `uv sync` or a build on Windows. Removed files are not shown either.
+
 The launcher keeps the last review in `%USERPROFILE%\puddibox\state\<project>.last-review.json`. The
-extension shows it in the **Last review** section of the panel. The file
+extension shows its alerts in the dock, with **Open** or **Diff**, **Delete** and **OK** for each. The file
 `state\<project>.review.json` exists while a session runs; if it is still there after the session, the
 review did not run, and the next start shows it.
 
@@ -352,8 +441,8 @@ the agent writes and a Windows tool runs later. Some tools do this without your 
   with your permissions.
 - CI runs changes in `.github/workflows/` after you push, with the repository secrets.
 
-So: test agent code in the sandbox first, read the post-session review, and run code on Windows
-only after you read the diff.
+So: test agent code in the sandbox first, read the post-session review **and the full git diff**, and
+run code on Windows only after that.
 
 ### Exfiltration through allowed domains
 
@@ -424,9 +513,8 @@ here, so read the files yourself before you try it:
   unchanged as its entrypoint. Without them the sandbox is not verified.
 - `$DefaultDomains` in `claude-box.ps1`: the package registry of your language must be on the
   allowlist (for example `registry.npmjs.org`). Each domain is a new exfiltration channel.
-- [Post-session review](#post-session-review): the list of trusted files is for Python projects.
-  Other toolchains have their own files that run on Windows (for example `package.json` scripts or
-  `build.rs`).
+- [Post-session review](#post-session-review): it does not list project files that a toolchain runs on
+  Windows (for example `package.json` scripts or `build.rs`). Read them in the git diff.
 
 ## Line endings
 
@@ -461,6 +549,9 @@ until the next checkout.
 | `egress: FAIL, api.anthropic.com is reachable through the egress proxy in token mode` | `-AllowDomain` added `api.anthropic.com` back. Remove it, or use `-NoToken`. |
 | Claude asks for a login in token mode | Rebuild the images. The agent image marks the onboarding as done in token mode. |
 | Extension: `sandbox ?` or **Launcher status failed** | The launcher is missing or too old (no `-Status`). Update the kit, or check `puddibox.launcherPath`. |
+| `winrun: no request queue` | The session started without Windows Sandbox. Select a mode in the dock, or use `-WindowsSandbox`, and start a new session. |
+| `wsb.exe not found` | Turn on the **Windows Sandbox** feature. The `wsb` command needs Windows 11 24H2 or later. |
+| `wsb start failed: ...` | Windows Sandbox itself did not start. Run `wsb start` without puddibox. If it gives the same error, restart Windows, or turn the feature off and on again. |
 | Extension: usage always shows `$(account)` | No usage from the sandbox: no session in token mode runs, or `api-proxy` is older than the usage change. Rebuild the images. The tooltip shows the state. |
 
 Manual cleanup after a crash:
@@ -475,7 +566,9 @@ wslc network rm <name>
 
 Tested on Windows 11 with wslc: image build, sandbox start checks, sandbox shell, Claude Code
 login and sessions, uv with PyPI, `hostLoopback: none`, `storagePath` on another drive, token mode
-through `api-proxy`, the VS Code extension (status bar, panel, stop from the panel).
+through `api-proxy`, the VS Code extension.
+
+Experimental: [Windows Sandbox](#windows-sandbox-experimental).
 
 Not yet verified: that `wslc container rm` refuses to remove a running container (the launcher
 uses this to detect a running sandbox for the same project).

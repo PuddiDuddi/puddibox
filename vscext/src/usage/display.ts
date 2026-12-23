@@ -88,7 +88,7 @@ function tooltip(spec: Spec, w: UsageWindow | undefined, expired: boolean, v: Us
     lines.push(`**${spec.title}**: ${pct}%`);
     lines.push(
       expired
-        ? 'The window has reset since this was read.'
+        ? `The window reset at ${fmtDate(w.resetsAt * 1000)}. No newer data yet: they come from a token-mode session after its next message, or from a click.`
         : `Resets in: ${fmtTimeLeft(w.resetsAt, spec.mode)} (${fmtDate(w.resetsAt * 1000)})`
     );
     const src = snap.source === 'api-proxy' ? 'api-proxy' : 'login Windows';
@@ -114,9 +114,9 @@ function tooltip(spec: Spec, w: UsageWindow | undefined, expired: boolean, v: Us
 }
 
 function showEmpty(item: vscode.StatusBarItem, spec: Spec, v: UsageView): void {
-  item.text = '$(circle-slash) usage';
+  item.text = `${spec.icon} ${spec.label}${bar(0)} \u2014`;
+  item.color = new vscode.ThemeColor('disabledForeground');
   item.tooltip = tooltip(spec, undefined, false, v);
-  item.color = undefined;
   item.backgroundColor = undefined;
   item.show();
 }
@@ -125,22 +125,22 @@ export function renderItems(items: [vscode.StatusBarItem, vscode.StatusBarItem],
   const snap = v.snapshot;
   const now = Date.now();
   if (!snap || (!snap.fiveHour && !snap.sevenDay)) {
-    showEmpty(items[0], SPECS[0], v);
-    items[1].hide();
+    SPECS.forEach((spec, i) => showEmpty(items[i], spec, v));
     return;
   }
   SPECS.forEach((spec, i) => {
     const item = items[i];
     const w = snap[spec.key];
     if (!w) {
-      if (i === 0) showEmpty(item, spec, v);
-      else item.hide();
+      showEmpty(item, spec, v);
       return;
     }
     const pct = Math.round(w.utilization * 100);
     const expired = now / 1000 > w.resetsAt;
     if (expired) {
-      item.text = `$(history) ${spec.label}reset`;
+      // The window has reset since the last read: show an empty bar, not a bare "reset", so the
+      // item keeps its place and shape until new data arrive.
+      item.text = `${spec.icon} ${spec.label}${bar(0)} \u2014`;
       item.color = new vscode.ThemeColor('disabledForeground');
       item.backgroundColor = undefined;
     } else if (v.live) {
@@ -150,8 +150,9 @@ export function renderItems(items: [vscode.StatusBarItem, vscode.StatusBarItem],
       item.color = undefined;
       item.backgroundColor = bgColor(pct);
     } else {
+      // Old data: the same bar, dimmed, with its age. The tooltip says where it came from.
       const src = snap.source === 'windows-login' ? ' $(account)' : '';
-      item.text = `$(history) ${spec.label}${pct}% · ${fmtAge(now - snap.observedAt)}${src}`;
+      item.text = `${spec.icon} ${spec.label}${bar(pct)} ${pct}% · ${fmtAge(now - snap.observedAt)}${src}`;
       item.color = new vscode.ThemeColor('disabledForeground');
       item.backgroundColor = undefined;
     }

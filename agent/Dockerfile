@@ -64,15 +64,17 @@ RUN git config --system --add safe.directory /workspace
 RUN mkdir -p /workspace /home/claude/.claude /home/claude/.cache/uv \
  && chown -R claude:claude /home/claude
 
-COPY entrypoint.sh check-egress.sh /usr/local/bin/
-RUN sed -i 's/\r$//' /usr/local/bin/entrypoint.sh /usr/local/bin/check-egress.sh \
- && chmod 0755 /usr/local/bin/entrypoint.sh /usr/local/bin/check-egress.sh
+COPY entrypoint.sh check-egress.sh winrun /usr/local/bin/
+RUN sed -i 's/\r$//' /usr/local/bin/entrypoint.sh /usr/local/bin/check-egress.sh /usr/local/bin/winrun \
+ && chmod 0755 /usr/local/bin/entrypoint.sh /usr/local/bin/check-egress.sh /usr/local/bin/winrun
 
 # Build gates: fail the build early if something essential is missing.
 RUN set -eu; \
-    for c in setpriv tini git curl rg uv timeout getent; do \
+    for c in setpriv tini git curl rg uv timeout getent jq winrun; do \
       command -v "$c" >/dev/null || { echo "missing tool: $c" >&2; exit 1; }; \
     done; \
+    winrun --help 2>/dev/null; \
+    test -r /proc/sys/kernel/random/uuid; \
     su claude -s /bin/bash -c 'export PATH=/home/claude/.local/bin:$PATH; claude --version'; \
     su claude -s /bin/bash -c 'python3 --version && python --version'; \
     su claude -s /bin/bash -c 'uv python list --only-installed'; \
