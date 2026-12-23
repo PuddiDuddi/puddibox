@@ -84,6 +84,7 @@ export function groupSessions(containers: readonly WslcContainer[]): SessionInfo
       mode: modeOf(agent.c, agent.labels),
       auth,
       wsb: agent.labels.wsb === 'Headless' || agent.labels.wsb === 'Gui' || agent.labels.wsb === 'None' ? agent.labels.wsb : undefined,
+      image: agent.labels.image || undefined,
       projectPath: hostPathOf(agent.c.Labels),
       startedAt: parseCreatedAt(agent.c.CreatedAt),
       agentContainer: agent.c.Names,

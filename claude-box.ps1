@@ -41,6 +41,7 @@
   .\claude-box.ps1 -NoToken              # this session only: ignore the stored token, use /login
   .\claude-box.ps1 -Path D:\proj\foo -Status -Json   # project id, names and state; changes nothing
   .\claude-box.ps1 -WindowsSandbox Headless      # the agent can run Windows commands with "winrun"
+  .\claude-box.ps1 -Image claude-sandbox:web    # agent image with more tools, see agent\images
   .\claude-box.ps1 -Timing                       # print the time of each start step
   .\claude-box.ps1 -TestWindowsSandbox [-WindowsSandbox Gui]   # start a sandbox, run ver, stop it
 #>
@@ -495,6 +496,9 @@ if (-not $NoToken) {
 $TokenMode = [bool]$token
 $LabelMode = if ($Shell) { 'shell' } elseif ($Bypass) { 'bypass' } else { 'claude' }
 $LabelAuth = if ($TokenMode) { 'token' } else { 'login' }
+# Tag of our own image ("local", "web", ...). A label, because the image column of a container
+# shows only an id after the image is rebuilt.
+$LabelImage = if ($Image -match '^claude-sandbox:([a-z0-9-]+)$') { $Matches[1] } else { 'custom' }
 $images = @($Image, $ProxyImage)
 if ($TokenMode) { $images += $ApiProxyImage }
 
@@ -505,7 +509,8 @@ foreach ($img in $images) {
     if (-not $tag) { $tag = 'latest' }
     $re = "(?m)(^|[\s/])$([regex]::Escape($repo))(\s+|:)$([regex]::Escape($tag))(\s|$)"
     if ($imageList -notmatch $re) {
-        throw "Image '$img' not found. Run .\Build-ClaudeSandbox.ps1 first."
+        $buildArg = if ($img -match '^claude-sandbox:(?!local$)([a-z0-9-]+)$') { " -Images $($Matches[1])" } else { '' }
+        throw "Image '$img' not found. Run .\Build-ClaudeSandbox.ps1$buildArg first."
     }
 }
 
@@ -540,9 +545,14 @@ foreach ($d in $mountDirs) {
 $baseDomains = if ($TokenMode) { $DefaultDomains | Where-Object { $_ -ne 'api.anthropic.com' } } else { $DefaultDomains }
 $domains = @($baseDomains + ($AllowDomain | ForEach-Object { $_ -split ',' }) |
     ForEach-Object { $_.Trim().ToLowerInvariant() } | Where-Object { $_ } | Select-Object -Unique)
-if ($TokenMode -and ($domains -contains 'api.anthropic.com' -or $domains -contains '.anthropic.com')) {
+if ($TokenMode -and ($domains -contains 'api.anthropic.com' -or $domains -contains '.api.anthropic.com' -or $domains -contains '.anthropic.com')) {
     throw "Token mode closes api.anthropic.com for the agent. Remove it from -AllowDomain, or use -NoToken."
 }
+# squid does not accept a domain that a ".suffix" entry already covers.
+$domains = @($domains | Where-Object {
+    $d = $_
+    -not ($domains | Where-Object { $_ -ne $d -and $_.StartsWith('.') -and ".$($d.TrimStart('.'))".EndsWith($_) })
+})
 $ProxyUrl = "http://${ProxyName}:3128"
 $ApiUrl = "http://${ApiName}:8080"
 $NoProxy = "localhost,127.0.0.1"
@@ -590,7 +600,7 @@ Write-Timing 'snapshot'
 $exitCode = 1
 $WsbBroker = $null
 try {
-    Write-Host "Sandbox for $Project"
+    Write-Host "Sandbox for $Project (image $Image)"
     wslc network create --internal $NetName | Out-Null; Assert-Wslc "network create"
     Write-Timing 'network create'
 
@@ -636,7 +646,7 @@ try {
         '--name', $AgentName,
         '--label', "puddibox.id=$Id", '--label', 'puddibox.role=agent',
         '--label', "puddibox.mode=$LabelMode", '--label', "puddibox.auth=$LabelAuth",
-        '--label', "puddibox.wsb=$WindowsSandbox",
+        '--label', "puddibox.wsb=$WindowsSandbox", '--label', "puddibox.image=$LabelImage",
         '--network', $NetName,
         '-e', "HTTPS_PROXY=$ProxyUrl", '-e', "HTTP_PROXY=$ProxyUrl", '-e', "NO_PROXY=$NoProxy",
         '-e', "https_proxy=$ProxyUrl", '-e', "http_proxy=$ProxyUrl", '-e', "no_proxy=$NoProxy",

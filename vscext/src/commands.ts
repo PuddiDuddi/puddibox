@@ -1,8 +1,10 @@
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { DOMAIN_RE, getExtraDomains, setExtraDomains } from './allowlist';
+import { STANDARD_IMAGE, editAgentImage, getAgentImage, imageOfFile, imageRef, newAgentImage, setAgentImage } from './agentImage';
+import { getExtraDomains, openAllowlist, registerAllowlist } from './allowlist';
 import { refreshDock } from './dock/view';
 import { getWsbMode } from './wsbMode';
+import { applyLive } from './liveAllowlist';
 import { currentProjectPath, getProjectStatus, launcherPath } from './launcher';
 import { buildScriptPath, runLauncher, runScriptInTerminal } from './terminal';
 import { SessionInfo, SessionWatcher } from './types';
@@ -75,10 +77,14 @@ async function start(ctx: vscode.ExtensionContext, watcher: SessionWatcher, kind
   const args = ['-Path', project];
   if (kind === 'bypass') args.push('-Bypass');
   if (kind === 'shell') args.push('-Shell');
-  const extra = getExtraDomains(ctx, project);
+  const st = await getProjectStatus(project);
+  const extra = st ? getExtraDomains(ctx, project, st.id) : [];
+  if (!st) void vscode.window.showWarningMessage('puddibox: the launcher status failed, so this session starts without the extra domains of the project.');
   if (extra.length) args.push('-AllowDomain', extra.join(','));
   const wsb = getWsbMode(ctx, project);
   if (wsb !== 'None') args.push('-WindowsSandbox', wsb);
+  const image = getAgentImage(ctx, project);
+  if (image !== STANDARD_IMAGE) args.push('-Image', imageRef(image));
   const title = kind === 'bypass' ? `Claude (bypass): ${name}` : kind === 'shell' ? `Sandbox shell: ${name}` : `Claude: ${name}`;
   await runLauncher(args, title);
 }
@@ -157,19 +163,32 @@ async function editAllowlist(ctx: vscode.ExtensionContext): Promise<void> {
     void vscode.window.showErrorMessage('puddibox: open a local folder first.');
     return;
   }
-  const value = await vscode.window.showInputBox({
-    title: `Extra egress domains: ${folderName(project)}`,
-    prompt: 'Comma separated, e.g. example.com, .cdn.example.com. Each domain is a new way for data to leave the sandbox. Empty clears the list.',
-    value: getExtraDomains(ctx, project).join(', '),
-    validateInput: (v) => {
-      const bad = v.split(',').map((d) => d.trim().toLowerCase()).filter(Boolean).find((d) => !DOMAIN_RE.test(d));
-      return bad ? `Not a valid domain: ${bad}` : undefined;
-    },
-  });
-  if (value === undefined) return;
-  await setExtraDomains(ctx, project, value.split(','));
+  const st = await getProjectStatus(project);
+  if (st) await openAllowlist(ctx, project, st.id);
+  else void vscode.window.showErrorMessage('puddibox: could not read project status.');
+}
+
+/** After the allowlist file is saved: give the list to the running session of that project. */
+async function allowlistSaved(ctx: vscode.ExtensionContext, watcher: SessionWatcher, id: string): Promise<void> {
   refreshDock();
-  void vscode.window.showInformationMessage('puddibox: extra domains saved. They apply from the next start.');
+  await watcher.refresh();
+  const s = watcher.sessions.find((x) => x.running && x.id.toLowerCase() === id.toLowerCase());
+  if (!s) {
+    void vscode.window.setStatusBarMessage('puddibox: allowlist saved, applies from the next session', 5000);
+    return;
+  }
+  const error = await applyLive(s, getExtraDomains(ctx, '', s.id));
+  if (error) void vscode.window.showErrorMessage(`puddibox: the running session keeps its old allowlist: ${error}`);
+  else void vscode.window.showInformationMessage('puddibox: allowlist applied to the running session.');
+}
+
+/** After an image Dockerfile is saved: offer the rebuild, which is what makes the edit count. */
+async function offerRebuild(file: string): Promise<void> {
+  const name = imageOfFile(file);
+  if (!name) return;
+  refreshDock();
+  const pick = await vscode.window.showInformationMessage(`Image "${name}" changed. Rebuild it to use the change in the next session.`, 'Rebuild');
+  if (pick === 'Rebuild') await runScriptInTerminal(buildScriptPath(), ['-Images', name], `puddibox: rebuild ${name}`);
 }
 
 export function registerCommands(ctx: vscode.ExtensionContext, watcher: SessionWatcher): void {
@@ -183,6 +202,7 @@ export function registerCommands(ctx: vscode.ExtensionContext, watcher: SessionW
     await watcher.refresh();
     const p = currentProjectPath();
     if (p) await getProjectStatus(p, true);
+    refreshDock(true); // lists the images again too
   });
   reg('puddibox.setToken', () => runLauncher(['-SetToken'], 'puddibox: store token'));
   reg('puddibox.removeToken', async () => {
@@ -194,12 +214,34 @@ export function registerCommands(ctx: vscode.ExtensionContext, watcher: SessionW
     if (pick === 'Remove') await runLauncher(['-RemoveToken'], 'puddibox: remove token');
   });
   reg('puddibox.rebuildImages', async () => {
+    // Extra images that exist are always rebuilt; the one chosen here may not be built yet.
+    const project = currentProjectPath();
+    const image = project ? getAgentImage(ctx, project) : STANDARD_IMAGE;
+    const extra = image !== STANDARD_IMAGE;
     const pick = await vscode.window.showWarningMessage(
       'Rebuild the sandbox images? This can take several minutes.',
-      { modal: true },
+      { modal: true, detail: extra ? `Includes ${imageRef(image)}, the image chosen for this project.` : undefined },
       'Rebuild'
     );
-    if (pick === 'Rebuild') await runScriptInTerminal(buildScriptPath(), [], 'puddibox: rebuild images');
+    if (pick === 'Rebuild') await runScriptInTerminal(buildScriptPath(), extra ? ['-Images', image] : [], 'puddibox: rebuild images');
   });
   reg('puddibox.editAllowlist', () => editAllowlist(ctx));
+  reg('puddibox.editImage', async () => {
+    const project = currentProjectPath();
+    const image = project ? getAgentImage(ctx, project) : STANDARD_IMAGE;
+    if (image !== STANDARD_IMAGE) await editAgentImage(image);
+    else await vscode.commands.executeCommand('puddibox.newImage');
+  });
+  reg('puddibox.newImage', async () => {
+    const project = currentProjectPath();
+    const name = await newAgentImage();
+    if (name && project) await setAgentImage(ctx, project, name);
+    refreshDock();
+  });
+  // One at a time, so that the last save wins.
+  let saves: Promise<void> = Promise.resolve();
+  registerAllowlist(ctx, (id) => {
+    saves = saves.then(() => allowlistSaved(ctx, watcher, id)).catch((e) => { void vscode.window.showErrorMessage(`puddibox: ${String(e)}`); });
+  });
+  ctx.subscriptions.push(vscode.workspace.onDidSaveTextDocument((d) => { void offerRebuild(d.uri.fsPath); }));
 }

@@ -2,16 +2,17 @@ import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
+import { listAgentImages, setAgentImage } from '../agentImage';
+import { openChanges, watchChanges } from '../gitChanges';
 import { currentProjectPath, getProjectStatus, onDidRefreshStatus } from '../launcher';
 import { SessionWatcher } from '../types';
 import { runWslc } from '../wslc';
 import { markChecked } from '../reviewState';
 import { runLauncher } from '../terminal';
 import { WSB_MODES, WsbMode, getWsbMode, setWsbMode } from '../wsbMode';
-import { VOLUME_KINDS, VolumeKind, buildDockState, changePath, entryKind, getShownReview, invalidateImages, isRootGit, reviewWhen, wsbLogPath } from './data';
+import { VOLUME_KINDS, VolumeKind, buildDockState, changePath, entryKind, getShownReview, invalidateImages, isRootGit, wsbLogPath } from './data';
 
 export const DOCK_VIEW_ID = 'puddibox.dock';
-const REVIEW_SCHEME = 'puddibox-review';
 
 const VOLUME_LOSS: Record<VolumeKind, string> = {
   config: 'the Claude login, settings and conversation history of this project',
@@ -25,8 +26,8 @@ const VOLUME_LOSS: Record<VolumeKind, string> = {
  */
 type Action =
   | 'start' | 'startBypass' | 'shell' | 'stop' | 'stopOther' | 'refresh' | 'showTerminal'
-  | 'setToken' | 'removeToken' | 'rebuildImages' | 'editAllowlist' | 'removeVolume'
-  | 'alertShow' | 'alertDelete' | 'alertOk' | 'showReview' | 'openSettings' | 'setWsbMode' | 'openWsbLog' | 'testWsb';
+  | 'setToken' | 'removeToken' | 'rebuildImages' | 'editAllowlist' | 'editImage' | 'newImage' | 'removeVolume'
+  | 'alertShow' | 'alertDelete' | 'alertOk' | 'reviewChanges' | 'openChange' | 'openScm' | 'openSettings' | 'setWsbMode' | 'setAgentImage' | 'openWsbLog' | 'testWsb';
 
 const SIMPLE: Partial<Record<Action, string>> = {
   start: 'puddibox.start',
@@ -38,7 +39,9 @@ const SIMPLE: Partial<Record<Action, string>> = {
   removeToken: 'puddibox.removeToken',
   rebuildImages: 'puddibox.rebuildImages',
   editAllowlist: 'puddibox.editAllowlist',
-  showReview: 'puddibox.showLastReview',
+  editImage: 'puddibox.editImage',
+  newImage: 'puddibox.newImage',
+  reviewChanges: 'puddibox.reviewChanges',
 };
 
 let view: vscode.WebviewView | undefined;
@@ -99,6 +102,15 @@ export function registerDock(ctx: vscode.ExtensionContext, watcher: SessionWatch
         if (arg) await alertOk(ctx, arg);
         await push(true); // a forced status read also updates the status bar item
         return;
+      case 'openChange': {
+        // openChanges opens only a path that git reports as changed.
+        const project = currentProjectPath();
+        if (project && arg) await openChanges(project, arg);
+        return;
+      }
+      case 'openScm':
+        await vscode.commands.executeCommand('workbench.view.scm');
+        return;
       case 'testWsb': {
         const project = currentProjectPath();
         const gui = project && getWsbMode(ctx, project) === 'Gui';
@@ -112,6 +124,14 @@ export function registerDock(ctx: vscode.ExtensionContext, watcher: SessionWatch
         const project = currentProjectPath();
         if (project && arg && (WSB_MODES as readonly string[]).includes(arg)) {
           await setWsbMode(ctx, project, arg as WsbMode);
+          await push(false);
+        }
+        return;
+      }
+      case 'setAgentImage': {
+        const project = currentProjectPath();
+        if (project && arg && listAgentImages().some((i) => i.name === arg)) {
+          await setAgentImage(ctx, project, arg);
           await push(false);
         }
         return;
@@ -137,12 +157,14 @@ export function registerDock(ctx: vscode.ExtensionContext, watcher: SessionWatch
     }
   }
 
+  watchChanges(ctx, () => { void push(false); });
+
   const provider: vscode.WebviewViewProvider = {
     resolveWebviewView(v) {
       view = v;
       const media = vscode.Uri.joinPath(ctx.extensionUri, 'media');
       v.webview.options = { enableScripts: true, enableCommandUris: false, localResourceRoots: [media] };
-      v.webview.html = html(v.webview, media);
+      v.webview.html = html(v.webview, media, String(ctx.extension.packageJSON.version));
       v.webview.onDidReceiveMessage((msg) => { void onMessage(msg).catch((e) => vscode.window.showErrorMessage(`puddibox: ${String(e)}`)); });
       v.onDidChangeVisibility(() => { if (v.visible) void push(false); });
       v.onDidDispose(() => { if (view === v) view = undefined; });
@@ -164,10 +186,9 @@ export function registerDock(ctx: vscode.ExtensionContext, watcher: SessionWatch
     vscode.window.onDidChangeActiveTextEditor(() => { void push(false); }),
     vscode.workspace.onDidChangeWorkspaceFolders(() => { void push(false); }),
     vscode.workspace.onDidChangeConfiguration((e) => { if (e.affectsConfiguration('puddibox')) void push(false); }),
-    vscode.workspace.registerTextDocumentContentProvider(REVIEW_SCHEME, { provideTextDocumentContent: () => reviewText() }),
-    vscode.commands.registerCommand('puddibox.showLastReview', async () => {
-      const doc = await vscode.workspace.openTextDocument(vscode.Uri.parse(`${REVIEW_SCHEME}:/Last review.txt?${Date.now()}`));
-      await vscode.window.showTextDocument(doc, { preview: true });
+    vscode.commands.registerCommand('puddibox.reviewChanges', async () => {
+      const project = currentProjectPath();
+      if (project) await openChanges(project);
     }),
     vscode.commands.registerCommand('puddibox.toggleDock', async () => {
       if (view && view.visible) await vscode.commands.executeCommand('workbench.action.closeAuxiliaryBar');
@@ -176,10 +197,12 @@ export function registerDock(ctx: vscode.ExtensionContext, watcher: SessionWatch
   );
 }
 
-function html(webview: vscode.Webview, media: vscode.Uri): string {
+function html(webview: vscode.Webview, media: vscode.Uri, version: string): string {
   const nonce = crypto.randomBytes(16).toString('base64');
-  const css = webview.asWebviewUri(vscode.Uri.joinPath(media, 'dock.css'));
-  const js = webview.asWebviewUri(vscode.Uri.joinPath(media, 'dock.js'));
+  // The version in the query keeps the webview from reusing files of an older version.
+  const query = `v=${encodeURIComponent(version)}`;
+  const css = webview.asWebviewUri(vscode.Uri.joinPath(media, 'dock.css')).with({ query });
+  const js = webview.asWebviewUri(vscode.Uri.joinPath(media, 'dock.js')).with({ query });
   // No inline script or style, no remote content: everything the dock shows is text from the state.
   const csp = [
     "default-src 'none'",
@@ -275,31 +298,6 @@ async function alertOk(ctx: vscode.ExtensionContext, rel: string): Promise<void>
   if (!s || !s.changes.some((x) => x.path.replace(/\\/g, '/') === rel)) return;
   const orig = s.changes.find((x) => x.path.replace(/\\/g, '/') === rel);
   if (orig) await markChecked(ctx, s.project, s.review.at, orig.path);
-}
-
-/** Full report as plain text (read-only document). File names come from the agent; plain text only. */
-function reviewText(): string {
-  const s = getShownReview();
-  if (!s) return 'No review yet for this project.\n';
-  const mark = { added: '+ added  ', removed: '- removed', changed: '~ changed' } as const;
-  const lines = [
-    `Last review: ${s.project}`,
-    `Time:        ${reviewWhen(s.review)}`,
-    `Kind:        ${s.review.kind === 'leftover' ? 'leftover (a previous session ended without a review; includes your own edits)' : `end of session (exit code ${s.review.exitCode})`}`,
-    `Changes:     ${s.changes.length}`,
-    '',
-  ];
-  for (const c of s.changes) {
-    lines.push(`${mark[c.change]}  ${c.path}${c.detail ? `  ${c.detail}` : ''}`);
-    if (c.reason) lines.push(`             ${c.reason}`);
-  }
-  if (s.changes.length) {
-    lines.push('', 'Check each file in the VS Code diff. A nested .git, a .pth or .pyc file, an executable',
-      'or a link is suspicious. Do not run tests, uv sync or scripts on Windows before that.');
-  } else {
-    lines.push('No changes to files that Windows executes or trusts.');
-  }
-  return lines.join('\n') + '\n';
 }
 
 async function removeVolume(kind: VolumeKind, watcher: SessionWatcher): Promise<void> {

@@ -49,11 +49,8 @@ export function registerSessionIndicator(ctx: vscode.ExtensionContext, watcher: 
       else if (s.mode === 'shell') text = '$(terminal) sandbox: shell';
       else text = '$(vm-running) sandbox';
     }
-    // The launcher keeps the review file while a session runs; it means "not reviewed" only after.
-    const pending = status.reviewPending && !s;
     const alerts = s ? 0 : openAlerts(ctx, status.project, status.lastReview).length;
-    const review = pending || alerts > 0;
-    if (review) { text += alerts ? ` $(report) ${alerts}` : ' $(report)'; warn = true; }
+    if (alerts) { text += ` $(report) ${alerts}`; warn = true; }
     if (others > 0) text += ` +${others}`;
     item.text = text;
     item.backgroundColor = warn ? new vscode.ThemeColor('statusBarItem.warningBackground') : undefined;
@@ -63,7 +60,6 @@ export function registerSessionIndicator(ctx: vscode.ExtensionContext, watcher: 
       ? `Session: ${s.mode}, auth: ${s.auth}, container ${esc(s.agentContainer)}\n\n`
       : 'No running session.\n\n');
     if (alerts) tip.appendMarkdown(`$(report) ${alerts} alert(s): the agent created files that Windows would run. See the dock.\n\n`);
-    else if (pending) tip.appendMarkdown('$(report) A previous session ended without a review.\n\n');
     if (others > 0) tip.appendMarkdown(`${others} other running sandbox(es).\n\n`);
     tip.appendMarkdown('*Click to show or hide the puddibox dock*');
     item.tooltip = tip;

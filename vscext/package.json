@@ -2,7 +2,7 @@
   "name": "puddibox",
   "displayName": "puddibox",
   "description": "Claude Code sandbox sessions in a dock, subscription usage in the status bar",
-  "version": "0.3.3",
+  "version": "0.4.4",
   "publisher": "local",
   "license": "MIT",
   "repository": {
@@ -88,15 +88,27 @@
         "icon": "$(edit)"
       },
       {
+        "command": "puddibox.editImage",
+        "title": "Edit the agent image of this project",
+        "category": "puddibox",
+        "icon": "$(edit)"
+      },
+      {
+        "command": "puddibox.newImage",
+        "title": "New agent image",
+        "category": "puddibox",
+        "icon": "$(add)"
+      },
+      {
         "command": "puddibox.usage.refresh",
         "title": "Refresh usage",
         "category": "puddibox"
       },
       {
-        "command": "puddibox.showLastReview",
-        "title": "Show last review",
+        "command": "puddibox.reviewChanges",
+        "title": "Review uncommitted changes",
         "category": "puddibox",
-        "icon": "$(open-preview)"
+        "icon": "$(diff-multiple)"
       },
       {
         "command": "puddibox.toggleDock",

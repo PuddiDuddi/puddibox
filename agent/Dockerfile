@@ -1,6 +1,10 @@
 # Claude Code sandbox image: Debian + git + uv (with preinstalled Pythons) + Claude Code (native).
 # Build: wslc build -t claude-sandbox:local agent
 #
+# Two stages: "base" (Debian, uv, Pythons) and "final" (Claude Code, start checks). An extra image
+# from agent/images/<name>/Dockerfile adds its tools between them: Build-ClaudeSandbox.ps1 builds
+# "base", then the tools on top of it, then "final" with TOOLS_IMAGE set to the result.
+#
 # Claude Code is installed at build time and auto-update is disabled at runtime
 # (the container filesystem is discarded after every session). To update Claude Code,
 # rebuild the image: .\Build-ClaudeSandbox.ps1
@@ -9,8 +13,10 @@
 #   ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.9.0@sha256:<digest>
 ARG BASE_IMAGE=debian:bookworm-slim
 ARG UV_IMAGE=ghcr.io/astral-sh/uv:latest
+# What "final" starts from: the "base" stage below, or an image with extra tools built on it.
+ARG TOOLS_IMAGE=base
 FROM ${UV_IMAGE} AS uv
-FROM ${BASE_IMAGE}
+FROM ${BASE_IMAGE} AS base
 
 ARG PYTHON_VERSIONS="3.12 3.13"
 # Gets the plain "python" and "python3" commands; must be one of PYTHON_VERSIONS.
@@ -36,6 +42,10 @@ ENV UV_PYTHON_INSTALL_DIR=/opt/uv-python \
 RUN uv python install ${PYTHON_VERSIONS} \
  && uv python install --default ${DEFAULT_PYTHON} \
  && chmod -R a+rX /opt/uv-python
+
+FROM ${TOOLS_IMAGE} AS final
+# The tools image may end as another user; the build and the start checks need root.
+USER root
 
 # Claude Code, native installer, as the unprivileged user.
 # Build-ClaudeSandbox.ps1 passes the exact version, so a new release invalidates the build cache

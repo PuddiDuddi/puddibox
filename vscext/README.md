@@ -33,7 +33,6 @@ Left side, for the project of the active editor:
 | `$(warning) sandbox: bypass` | Claude Code with `--dangerously-skip-permissions` (warning background) |
 | `$(terminal) sandbox: shell` | bash in the sandbox |
 | `$(report) N` | N open alerts from the last review; see the dock |
-| `$(report)` | the last session ended without a review; the launcher shows it at the next start |
 | `+N` | N sandboxes of other projects run |
 | `sandbox ?` | the launcher did not answer `-Status`; the tooltip shows why |
 
@@ -75,15 +74,22 @@ The dock is in the Secondary Side Bar. `Ctrl+Alt+P` shows or hides it. It shows 
   cleans up and shows the review. Sandboxes of other projects are listed below.
 - **Alerts**: files from the last session that Windows would run without you reading them, with the
   reason. **Open** or **Diff** shows the file, **Delete** removes a new file (after a confirmation),
-  **OK** hides an alert that you checked. **Full report** opens the review as a read-only document.
+  **OK** hides an alert that you checked.
+- **Changes**: the uncommitted files of the project, from the built-in Git extension. A click opens the diff
+  of one file, **Review all** opens all of them in one diff. `runs code` marks files that tests, a build, an
+  install or CI can run code from.
+- **Image**: the agent image for the next session of this project. **Edit** opens its Dockerfile, **New…**
+  creates an image from a template, **Rebuild** builds the images and updates Claude Code.
 - **Windows Sandbox (experimental)**: **Off**, **No window** or **With desktop** for the next session of
   this project, a **Test** button and the command log. See the main README.
 - **Project**: the project id and its volumes. You can remove a volume only when no session runs.
 - **Token**: stored or not stored, with buttons for `-SetToken` and `-RemoveToken` (in a terminal;
   the extension never sees the token).
-- **Allowlist**: the default domains and the extra domains of this project. The extra domains
-  are kept in the extension storage, not in the project, and go to the launcher as `-AllowDomain`.
-- **Images**: the build time, with a rebuild button that also updates Claude Code.
+- **Allowlist**: the default domains and the extra domains of this project. **Edit project
+  domains** opens them as a file, `%USERPROFILE%\puddibox\allowlist\<project>.txt`, outside the project. A
+  save also applies to the running session.
+
+The version of the extension is in the bottom right corner.
 
 ## Commands and shortcuts
 
@@ -91,7 +97,7 @@ The dock is in the Secondary Side Bar. `Ctrl+Alt+P` shows or hides it. It shows 
 - `Ctrl+Alt+Shift+C`: start with bypass permissions (after a confirmation).
 - `Ctrl+Alt+P`: show or hide the dock.
 - Command Palette, category `puddibox`: shell, stop, all sessions, token, rebuild images,
-  extra domains, last review.
+  extra domains, review changes, edit or create an agent image.
 
 ## Settings
 
@@ -109,8 +115,8 @@ All settings have the `application` scope. A project `.vscode/settings.json` can
 
 ## Security
 
-- The extension uses no settings from the workspace. It touches project files only when you click
-  **Open**, **Diff**, **Show** or **Delete** on an alert.
+- The extension uses no settings from the workspace. It opens or deletes project files only when
+  you click a file, **Review all**, or a button of an alert. Git reads the project through the built-in VS Code extension.
 - The dock has a strict content security policy, shows agent text only as plain text, and can start only a
   fixed list of actions.
 - The extension does not touch the `setup-token` token.

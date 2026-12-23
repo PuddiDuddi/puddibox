@@ -27,6 +27,7 @@ allowlist has PyPI. See [Python and uv](#python-and-uv) and [Other languages](#o
 - [Post-session review](#post-session-review)
 - [Limitations: read this first](#limitations-read-this-first)
 - [Domain allowlist](#domain-allowlist)
+- [Agent images](#agent-images)
 - [Python and uv](#python-and-uv)
 - [Other languages](#other-languages)
 - [Line endings](#line-endings)
@@ -255,8 +256,8 @@ Then run **Developer: Reload Window**. If the kit is not in `%USERPROFILE%\puddi
 What the extension gives you:
 
 - **Dock** in the Secondary Side Bar (`Ctrl+Alt+P`): start and stop sessions, sandboxes of other
-  projects, alerts from the last review, Windows Sandbox mode, project volumes, token, extra egress
-  domains, and image rebuild.
+  projects, uncommitted changes, alerts from the last review, the agent image, Windows Sandbox mode,
+  project volumes, token and extra egress domains.
 - **Status bar, left**: the session of the current project (`sandbox`, `sandbox: bypass`, `sandbox: shell`),
   the number of open alerts, and `+N` for sandboxes of other projects. A click shows or hides the dock.
 - **Status bar, right**: the 5-hour and 7-day subscription usage.
@@ -304,6 +305,7 @@ claude-box.ps1 -Resume                     # pick a conversation to resume
 claude-box.ps1 -ClaudeArgs '--model opus --append-system-prompt "be brief"'
 claude-box.ps1 -Pause                      # in a separate window: wait for Enter if there is something to read
 claude-box.ps1 -Status [-Json]             # project id, container and volume names, token, review, Windows Sandbox; changes nothing
+claude-box.ps1 -Image claude-sandbox:web   # agent image with more tools, see "Agent images"
 claude-box.ps1 -Timing                     # print the time of each start step
 claude-box.ps1 -WindowsSandbox Headless    # experimental: the agent can run Windows commands (None, Headless, Gui)
 claude-box.ps1 -TestWindowsSandbox         # start a Windows Sandbox, run a test command, stop it
@@ -410,8 +412,13 @@ shows an alert, with the reason, for each one that is new or changed:
 
 **The review does not show ordinary project files, also when Windows tools execute them.** Examples are
 `conftest.py`, `setup.py`, `pyproject.toml`, `package.json`, `Makefile`, `.pre-commit-config.yaml`,
-`.github/` and `.devcontainer/`. Earlier versions listed them. Read them in the git diff before you run
-tests, `uv sync` or a build on Windows. Removed files are not shown either.
+`.github/` and `.devcontainer/`. Read them in the git diff before you run tests, `uv sync` or a build on
+Windows. Removed files are not shown either.
+
+For the diff, use **Changes** in the dock. It lists the uncommitted files of the project, marks many of the files that
+tools run code from with `runs code`, and **Review all** opens everything in one diff. With the default
+read-only `.git` the agent cannot commit, so its work stays in this list, except files that `.gitignore`
+hides. Commit your own work before a session, and the list shows only what the agent did.
 
 The launcher keeps the last review in `%USERPROFILE%\puddibox\state\<project>.last-review.json`. The
 extension shows its alerts in the dock, with **Open** or **Diff**, **Delete** and **OK** for each. The file
@@ -471,9 +478,11 @@ There is no blocklist. The proxy blocks every domain that is not on the allowlis
 other than 443, plain HTTP and bare IP addresses.
 
 - Permanent change: edit `$DefaultDomains` in `claude-box.ps1`. No rebuild is necessary.
+- One project: **Edit project domains** in the dock opens `%USERPROFILE%\puddibox\allowlist\<project>.txt`,
+  one domain per line. When you save it in VS Code, it also applies to the running session. A removed domain
+  is blocked for new connections; open ones stay. The saved list replaces the `-AllowDomain` domains of that session.
 - One run: `claude-box.ps1 -AllowDomain example.org,.example.net`.
 - `example.org` allows only that host. `.example.org` allows the domain and all subdomains.
-  Do not list both forms of the same domain: Squid then does not start.
 - Do not add `example.com`. The startup check uses it as the blocked test domain.
 
 To find a blocked domain, read the proxy log during the session:
@@ -501,10 +510,31 @@ Tip for `CLAUDE.md` in your projects:
   UTF-8 without BOM as the legacy code page).
 ```
 
+## Agent images
+
+| Image | Contents |
+| --- | --- |
+| `claude-sandbox:local` (**Standard** in the dock) | git, uv, Python 3.12 and 3.13 |
+| `claude-sandbox:web` | the same, plus Chromium with Playwright, ffmpeg, webp, ImageMagick and Node.js, and Pillow, NumPy, SciPy and OpenCV for Python 3.12 (about 3.5 GB) |
+
+Choose the image in the dock, per project. It applies from the next session. The conversation history and
+the login stay, because they are in the project volume. Build an extra image one time with **Build images** in
+the dock or `.\Build-ClaudeSandbox.ps1 -Images web`. Later builds also refresh the extra images that you have.
+
+In the `web` image:
+
+- Playwright and the libraries are in the default `python3`. `uv run` uses the project `.venv` and does not see them.
+- Another Playwright version in `.venv` can need another Chromium, and the download servers are closed in the sandbox.
+- WebGL runs in software: `chromium.launch(args=['--use-angle=swiftshader', '--enable-unsafe-swiftshader'])`.
+
+**Edit** in the dock opens the Dockerfile of the selected image, and **New…** creates one from a template. They are
+in `agent\images\<name>\Dockerfile`. The file contains only tools, without `USER` or `ENTRYPOINT`:
+`agent/Dockerfile` adds Claude Code, the start checks and the drop to user `claude` after it.
+
 ## Other languages
 
-puddibox is set up and tested for Python only. In theory you can use a different agent image, for
-example with Node.js, Go or Rust (`claude-box.ps1 -Image my-image:local`). This is not documented
+puddibox is set up and tested for Python only. For other tools, first try an [extra image](#agent-images).
+In theory you can also use a completely different one (`claude-box.ps1 -Image my-image:local`). This is not documented
 here, so read the files yourself before you try it:
 
 - `agent/Dockerfile`: what the image must contain (user `claude` with UID 1000, `setpriv`, `tini`,

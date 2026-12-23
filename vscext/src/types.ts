@@ -61,6 +61,8 @@ export interface SessionInfo {
   startedAt?: Date;
   /** Windows Sandbox mode of the session (label puddibox.wsb), if the launcher set it. */
   wsb?: 'None' | 'Headless' | 'Gui';
+  /** Tag of the agent image (label puddibox.image): "local", "web", ... or "custom". */
+  image?: string;
   agentContainer: string;
   apiContainer?: string;
   egressContainer?: string;

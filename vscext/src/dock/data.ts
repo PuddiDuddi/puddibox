@@ -2,15 +2,18 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as os from 'os';
+import { AgentImage, getAgentImage, imageRef, listAgentImages } from '../agentImage';
 import { getExtraDomains } from '../allowlist';
+import { DEFAULT_DOMAINS } from '../liveAllowlist';
+import { FileChange, listChanges } from '../gitChanges';
 import { isChange, openAlerts } from '../reviewState';
 import { WsbMode, getWsbMode } from '../wsbMode';
 import { currentProjectPath, getProjectStatus, launcherPath, statusError } from '../launcher';
 import { runWslc } from '../wslc';
 import { LastReview, ProjectStatus, ReviewChange, SessionInfo, SessionMode, SessionWatcher } from '../types';
 
-// Same list as $DefaultDomains in claude-box.ps1. Token mode removes api.anthropic.com there.
-const DEFAULT_DOMAINS = ['api.anthropic.com', '.claude.ai', '.claude.com', 'pypi.org', 'files.pythonhosted.org'];
+/** Files listed in the dock; "Review all" always opens every change. */
+const MAX_FILES = 5;
 
 export type VolumeKind = 'config' | 'venv' | 'uvCache';
 export const VOLUME_KINDS: readonly VolumeKind[] = ['config', 'venv', 'uvCache'];
@@ -18,6 +21,8 @@ const VOLUME_LABEL: Record<VolumeKind, string> = { config: 'config', venv: 'venv
 
 /** Everything the dock shows. Plain JSON: it is posted to the webview, which renders text only. */
 export interface DockState {
+  /** Version of the running extension code. */
+  version: string;
   theme: 'atrament' | 'vscode';
   terminalIntegrated: boolean;
   /** Set when there is nothing project-specific to show. */
@@ -27,8 +32,8 @@ export interface DockState {
   launcherInProject?: string;
   session?: { mode: SessionMode; auth: string; since?: string; containers: { role: string; name: string }[] };
   others: { id: string; mode: SessionMode; since?: string; agent: string }[];
-  /** A killed session left a review for the next start. */
-  reviewPending: boolean;
+  /** Uncommitted changes. Absent without a git repository in the project folder. */
+  changes?: { total: number; files: FileChange[] };
   /** Open alerts of the last review (checked or deleted ones are gone). */
   alerts?: {
     when: string;
@@ -43,11 +48,16 @@ export interface DockState {
       canDelete: boolean;
     }[];
   };
-  /** The last review had no alerts, or all were handled. */
-  reviewClean?: string;
   volumes: { kind: VolumeKind; label: string; name: string; removable: boolean }[];
   tokenStored: boolean;
   images: { state: 'ok' | 'missing' | 'unknown'; built: string; missing: string[] };
+  /** Agent image of this project. Absent when the project status is unknown. */
+  agentImage?: {
+    selected: string;
+    options: (AgentImage & { /** Undefined when wslc gave no image list. */ built?: boolean })[];
+    /** Image of the running session of this project, if its launcher reported it. */
+    sessionImage?: string;
+  };
   domains: { name: string; note: string }[];
   /** Absent with a launcher that does not report Windows Sandbox. */
   windowsSandbox?: {
@@ -57,7 +67,7 @@ export interface DockState {
   };
 }
 
-/** The review shown in the dock; the full-report document and "open change" read it. */
+/** The review whose alerts the dock shows; the alert actions read it. */
 let shownReview: { project: string; review: LastReview; changes: ReviewChange[] } | undefined;
 
 export function getShownReview(): typeof shownReview {
@@ -152,10 +162,10 @@ export function invalidateImages(): void {
 export async function buildDockState(ctx: vscode.ExtensionContext, watcher: SessionWatcher, force = false): Promise<DockState> {
   const cfg = vscode.workspace.getConfiguration('puddibox');
   const base: DockState = {
+    version: String(ctx.extension.packageJSON.version),
     theme: cfg.get<string>('dock.theme') === 'vscode' ? 'vscode' : 'atrament',
     terminalIntegrated: cfg.get<string>('terminal') === 'integrated',
     others: [],
-    reviewPending: false,
     volumes: [],
     tokenStored: false,
     images: { state: 'unknown', built: '', missing: [] },
@@ -196,8 +206,6 @@ export async function buildDockState(ctx: vscode.ExtensionContext, watcher: Sess
     };
   }
   base.others = running.filter((s) => s.id !== st.id).map(otherRow);
-  // The launcher keeps the review file while a session runs; it means "not reviewed" only after.
-  base.reviewPending = st.reviewPending && idle;
 
   shownReview = undefined;
   const r = st.lastReview;
@@ -222,27 +230,36 @@ export async function buildDockState(ctx: vscode.ExtensionContext, watcher: Sess
           };
         }),
       };
-    } else {
-      base.reviewClean = reviewWhen(r);
     }
   }
+
+  const changes = await listChanges(project);
+  if (changes) base.changes = { total: changes.length, files: changes.slice(0, MAX_FILES) };
 
   base.volumes = VOLUME_KINDS.map((k) => ({ kind: k, label: VOLUME_LABEL[k], name: st.volumes[k], removable: idle }));
   base.tokenStored = st.tokenStored;
 
   if (force || !imageCache || Date.now() - imageCache.at > IMAGE_TTL_MS) imageCache = { at: Date.now(), value: await listImages() };
   const found = imageCache.value;
+  const options = listAgentImages();
+  const selected = getAgentImage(ctx, project, options);
+  const agentRef = imageRef(selected);
+  base.agentImage = {
+    selected,
+    options: options.map((o) => ({ ...o, built: found ? found.has(imageRef(o.name)) : undefined })),
+    sessionImage: mine?.image,
+  };
   if (found) {
-    const names = [st.images.agent, st.images.egressProxy, st.images.apiProxy];
+    const names = [agentRef, st.images.egressProxy, st.images.apiProxy];
     const missing = names.filter((n) => !found.has(n));
-    base.images = { state: missing.length ? 'missing' : 'ok', built: found.get(st.images.agent) ?? '', missing };
+    base.images = { state: missing.length ? 'missing' : 'ok', built: found.get(agentRef) ?? '', missing };
   }
 
   base.domains = DEFAULT_DOMAINS.map((d) => ({
     name: d,
     note: d === 'api.anthropic.com' && st.tokenStored ? 'only via api-proxy' : 'default',
   }));
-  for (const d of getExtraDomains(ctx, project)) base.domains.push({ name: d, note: 'project' });
+  for (const d of getExtraDomains(ctx, project, st.id)) base.domains.push({ name: d, note: 'project' });
   base.windowsSandbox = wsbInfo(ctx, project, st);
   if (base.windowsSandbox && mine) base.windowsSandbox.sessionMode = mine.wsb ?? 'None';
   return base;

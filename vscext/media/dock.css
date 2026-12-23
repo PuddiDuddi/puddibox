@@ -73,8 +73,6 @@ button.primary { background: var(--accent); border-color: var(--accent); color: 
 button.secondary:hover, button.danger:hover, button.warn:hover { background: var(--hover); }
 button.danger { color: var(--danger); }
 button.warn { color: var(--warn); }
-button.icon { width: 26px; height: 26px; border: 0; background: transparent; color: var(--muted); font-size: 15px; border-radius: 3px; }
-button.icon:hover { background: var(--hover); color: var(--text); }
 button.link { border: 0; background: transparent; padding: 0; color: var(--muted); text-decoration: underline; text-align: left; }
 button.link.danger { color: var(--danger); text-decoration: none; height: auto; }
 button.file {
@@ -82,12 +80,22 @@ button.file {
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 button.file:hover { color: var(--accent); }
-div.file { padding: 2px 0; }
+.changes { display: flex; flex-direction: column; }
+.changes button.file { display: flex; align-items: baseline; gap: 8px; }
+.more { align-self: center; margin-left: 4px; }
+.changes .letter { flex: none; width: 1ch; }
+.changes .letter.added { color: var(--ok); }
+.changes .letter.changed { color: var(--warn); }
+.changes .letter.deleted { color: var(--danger); }
+.changes .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-.segmented { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); border: 1px solid var(--line); border-radius: 3px; overflow: hidden; }
-.segmented button { height: 26px; border: 0; border-right: 1px solid var(--line); background: transparent; color: var(--muted); }
-.segmented button:last-child { border-right: 0; }
-.segmented button.on { background: var(--line); color: var(--text); }
+.pick { flex-wrap: nowrap; }
+.pick select {
+  flex: 1; min-width: 0; height: 28px; padding: 0 6px; border: 1px solid var(--line); border-radius: 3px;
+  background: var(--bg); color: var(--text); font-family: inherit; font-size: 12px;
+}
+.pick option { background: var(--bg); color: var(--text); }
+.pick select:focus-visible { outline: 1px solid var(--vscode-focusBorder, var(--accent)); }
 
 .section { border-bottom: 1px solid var(--line); }
 .section summary {
@@ -105,4 +113,9 @@ div.file { padding: 2px 0; }
 .alert-item { display: flex; flex-direction: column; gap: 4px; padding: 8px 0; border-top: 1px solid var(--line); }
 .alert-item .reason { font-size: 12px; }
 .alert-item .row button { height: 24px; padding: 0 10px; }
-.images { padding: 9px 14px; border-bottom: 1px solid var(--line); }
+/* Always in the bottom right corner of the dock; the padding keeps content clear of it. */
+#root { padding-bottom: 26px; }
+.version {
+  position: fixed; right: 0; bottom: 0; padding: 4px 10px; pointer-events: none;
+  background: var(--bg); color: var(--muted); font-size: 11px;
+}
