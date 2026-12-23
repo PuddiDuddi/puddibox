@@ -15,8 +15,6 @@ FROM ${BASE_IMAGE}
 ARG PYTHON_VERSIONS="3.12 3.13"
 # Gets the plain "python" and "python3" commands; must be one of PYTHON_VERSIONS.
 ARG DEFAULT_PYTHON="3.12"
-# Empty = the installer's default channel; or "stable", "latest", or a version such as "2.1.0".
-ARG CLAUDE_CODE_VERSION=""
 ENV DEBIAN_FRONTEND=noninteractive
 
 # util-linux provides setpriv (privilege drop), tini is PID 1.
@@ -40,6 +38,10 @@ RUN uv python install ${PYTHON_VERSIONS} \
  && chmod -R a+rX /opt/uv-python
 
 # Claude Code, native installer, as the unprivileged user.
+# Build-ClaudeSandbox.ps1 passes the exact version, so a new release invalidates the build cache
+# from here on. Declared here, not at the top, so the layers above stay cached.
+# Empty = the installer's default channel; or "stable", "latest", or a version such as "2.1.0".
+ARG CLAUDE_CODE_VERSION=""
 RUN su claude -s /bin/bash -c "curl -fsSL https://claude.ai/install.sh | bash -s -- ${CLAUDE_CODE_VERSION}"
 
 # Runtime environment.

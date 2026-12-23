@@ -133,7 +133,8 @@ Do these steps one time.
    ```
    This builds `claude-egress-proxy:local` (Alpine + Squid), `claude-api-proxy:local`
    (Alpine + Python) and `claude-sandbox:local` (Debian + git + uv + Python 3.12/3.13 + Claude Code).
-   Run it again to update Claude Code.
+   Run it again to update Claude Code: the script installs the newest version, and uses the build
+   cache if nothing changed. For another version, use `-ClaudeVersion stable` or `-ClaudeVersion 2.1.352`.
 
 4. Configure Git and Windows on the host:
    ```powershell
