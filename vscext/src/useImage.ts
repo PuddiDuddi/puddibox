@@ -14,6 +14,9 @@ export function imageDomains(name: string): string[] {
   }
 }
 
+/** For notifications, which cut long text anyway. */
+const few = (list: string[]): string => (list.length > 6 ? `${list.slice(0, 5).join(', ')} and ${list.length - 5} more` : list.join(', '));
+
 // Kit domains that a project got once. One that the user removed later is not in its allowlist any more
 // but still here, so it does not come back with every build or start.
 const GRANTED = 'puddibox.grantedDomains';
@@ -29,11 +32,11 @@ export function grantDomains(ctx: vscode.ExtensionContext, project: string, id: 
   try {
     if (added.length) saveDomains(ctx, project, id, before, [...before, ...added]);
   } catch (e) {
-    void vscode.window.showWarningMessage(`puddibox: add these domains in Setup → Network: ${added.join(', ')}. ${e instanceof Error ? e.message : String(e)}`);
+    void vscode.window.showWarningMessage(`puddibox: add these domains in Setup → Network: ${few(added)}. ${e instanceof Error ? e.message : String(e)}`);
     return [];
   }
   void ctx.globalState.update(GRANTED, { ...all, [id]: [...new Set([...had, ...wanted])] });
-  if (added.length) void vscode.window.showInformationMessage(`puddibox: this project can now reach ${added.join(', ')}. Change it in Setup → Network.`);
+  if (added.length) void vscode.window.showInformationMessage(`puddibox: this project can now reach ${few(added)}. Change it in Setup → Network.`);
   return added;
 }
 

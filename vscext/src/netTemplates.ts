@@ -12,6 +12,18 @@ export interface NetTemplate {
   note?: string;
 }
 
+/** One line per domain for the dock; a template with many domains is one line with their number. */
+export function domainLines(domains: string[]): { name: string; title?: string }[] {
+  const out: { name: string; title?: string }[] = [];
+  let rest = domains;
+  for (const t of NET_TEMPLATES) {
+    if (t.domains.length < 3 || !t.domains.every((d) => rest.includes(d))) continue;
+    rest = rest.filter((d) => !t.domains.includes(d));
+    out.push({ name: `${t.name} (${t.domains.length})`, title: t.domains.join('\n') });
+  }
+  return [...out, ...rest.map((name) => ({ name }))];
+}
+
 const kit = (id: string): string[] => KITS.find((k) => k.id === id)?.domains ?? [];
 
 export const NET_TEMPLATES: NetTemplate[] = [

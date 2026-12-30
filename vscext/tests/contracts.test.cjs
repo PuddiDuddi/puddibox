@@ -210,3 +210,9 @@ test('network templates hold valid domains and never an agent API', () => {
     }
   }
 });
+test('the dock shows a template with many domains as one line', () => {
+  const { NET_TEMPLATES, domainLines } = require('../out/netTemplates');
+  const github = NET_TEMPLATES.find((t) => t.id === 'github').domains;
+  assert.deepEqual(domainLines(['a.org', ...github, 'pypi.org']).map((l) => l.name), [`GitHub (${github.length})`, 'a.org', 'pypi.org']);
+  assert.deepEqual(domainLines(github.slice(1)).map((l) => l.name), github.slice(1));
+});

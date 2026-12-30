@@ -5,6 +5,7 @@ import { AgentImage, getAgentImage, imageRef, listAgentImages } from '../agentIm
 import { getExtraDomains } from '../allowlist';
 import { isInternetOpen } from '../internet';
 import { sessionName } from '../names';
+import { domainLines } from '../netTemplates';
 import { lastUpdate, updatedText } from '../updates';
 import { agentInImage, agentName, chosenProvider } from '../provider';
 import { WebServers, previewPort, webServers } from '../preview';
@@ -63,6 +64,8 @@ export interface DockState {
   volumes: { kind: VolumeKind; label: string; name: string; removable: boolean }[];
   tokenStored: boolean;
   images: { state: 'ok' | 'missing' | 'unknown'; built: string; missing: string[] };
+  /** The domains as the dock lists them, with templates in one line. */
+  domainLines?: { name: string; title?: string }[];
   /** Set when the last full update of the images is 7 days old or more. */
   updateDue?: string;
   /** Agent image of this project. Absent when the project status is unknown. */
@@ -277,6 +280,7 @@ export async function buildDockState(ctx: vscode.ExtensionContext, watcher: Sess
   }
 
   for (const d of getExtraDomains(ctx, project, st.id)) base.domains.push({ name: d, note: 'project' });
+  base.domainLines = domainLines(base.domains.map((d) => d.name));
   const updated = lastUpdate();
   if (updated?.due) base.updateDue = updatedText(updated);
   base.windowsSandbox = wsbInfo(ctx, project, st);

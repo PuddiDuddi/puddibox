@@ -19,6 +19,14 @@ const btn = (label, fn, cls = '', disabled = false) => {
 const space = () => h('i'),
   row = (...a) => h('div.row', ...a),
   hint = (t) => h('p.hint', t);
+const few = (list) => (list.length > 6 ? list.slice(0, 5).join(', ') + ' and ' + (list.length - 5) + ' more' : list.join(', '));
+/** Redraws the chips of a long field without a jump: at the end after adding, else where the user was. */
+function redraw(field, input, items) {
+  const top = field.scrollTop,
+    grew = field.children.length && items.length + 1 > field.children.length;
+  field.replaceChildren(...items, input);
+  field.scrollTop = grew ? field.scrollHeight : top;
+}
 const label = (n) => (n === 'local' ? 'Standard' : n);
 let s,
   page = 'overview',
@@ -232,6 +240,7 @@ function renderNetwork() {
           ),
     );
   const field = h('div.chips'),
+    count = h('span'),
     input = h('input');
   input.placeholder = '+ Type or paste a domain';
   input.value = domainDraft;
@@ -281,8 +290,9 @@ function renderNetwork() {
   }
   function sync() {
     showSets();
-    field.replaceChildren(
-      ...domains.map((d, i) =>
+    count.textContent = domains.length ? '　' + domains.length : '';
+    redraw(field, input,
+      domains.map((d, i) =>
         h(
           'span.chip' + (domainRe.test(d) ? '' : '.bad'),
           d,
@@ -292,14 +302,13 @@ function renderNetwork() {
               domains.splice(i, 1);
               result.textContent = '';
               sync();
-              input.focus();
+              input.focus({ preventScroll: true });
             },
             '',
             savingDomains,
           ),
         ),
       ),
-      input,
     );
     save.disabled = savingDomains || same();
   }
@@ -315,7 +324,8 @@ function renderNetwork() {
     const bad = domains.filter((d) => !domainRe.test(d));
     if (bad.length) {
       result.className = 'danger';
-      result.textContent = 'Not a domain: ' + bad.join(', ');
+      result.textContent = 'Not a domain: ' + few(bad);
+      field.querySelector('.bad')?.scrollIntoView({ block: 'nearest' });
       return;
     }
     savingDomains = true;
@@ -338,7 +348,7 @@ function renderNetwork() {
   };
   sync();
   form.append(
-    h('div.cap', 'PROJECT DOMAINS'),
+    h('div.cap', 'PROJECT DOMAINS', count),
     field,
     hint('example.com is that host only. .example.com also covers every subdomain. Full addresses can be pasted.'),
     hint('The agent can send data to every domain in this list. Its own API works without an entry here.'),
@@ -422,8 +432,10 @@ function linux() {
     d.showModal();
     return false;
   }
+  const images = h('div.names');
+  list.append(images);
   for (const n of names)
-    list.append(
+    images.append(
       btn(
         [h('span', '⬡'), label(n), space(), s.project && n === s.selected ? '✓' : ''],
         () => change(() => send('select', n)),
@@ -495,8 +507,8 @@ function linux() {
       findTimer = setTimeout(() => send('findPackage', q), 120);
     };
     function sync() {
-      field.replaceChildren(
-        ...r.packages.map((n, j) =>
+      redraw(field, input,
+        r.packages.map((n, j) =>
           h(
             'span.chip' + (n === build?.bad || verdicts[n]?.status === 'missing' || !/^[a-z0-9]([a-z0-9+.-]{0,98}[a-z0-9+.])?$/.test(n) ? '.bad' : ''),
             n,
@@ -508,14 +520,13 @@ function linux() {
                 said = '';
                 sync();
                 showNotes();
-                input.focus();
+                input.focus({ preventScroll: true });
               },
               '',
               build?.running,
             ),
           ),
         ),
-        input,
       );
       onSync?.();
       const fresh = r.packages.filter((n) => !verdicts[n]);
@@ -760,7 +771,7 @@ function renderWindows() {
         }, 450);
     };
     search.maxLength = 100;
-    const area = h('div');
+    const area = h('div.long');
     area.id = 'results';
     form.append(search, area);
     matches();
@@ -792,6 +803,8 @@ function renderWindows() {
           ),
       ),
     );
+    const have = h('div.long');
+    form.append(have);
     for (const t of tools) {
       const newer = updates.find((u) => u.id === t.id && u.version === t.version);
       const item = h(
@@ -802,14 +815,16 @@ function renderWindows() {
         newer && btn('Update', () => win('update', t.id), 'link', !!progress),
         btn('Remove', () => win('remove', t.id), 'remove', !!progress),
       );
-      form.append(item);
+      have.append(item);
       if (Array.isArray(t.needs) && t.needs.length)
-        form.append(hint('Declared dependencies: ' + t.needs.join(', ')));
+        have.append(hint('Declared dependencies: ' + few(t.needs)));
     }
   }
   form.append(h('div.cap', 'LOCAL FILES　' + files.length));
+  const local = h('div.long');
+  form.append(local);
   for (const f of files)
-    form.append(
+    local.append(
       h(
         'div.entry',
         h('code', f.name),

@@ -647,3 +647,24 @@ code {
     padding: 10px 14px 30px;
   }
 }
+
+/* Long content: lists have "+ N more" (dock.js), text from outside scrolls in its own box. */
+.rest {
+  align-self: flex-start;
+}
+.block.alert > p,
+.block.alert > code {
+  max-height: 140px;
+  overflow: auto;
+  flex: none;
+}
+.strip {
+  max-height: 170px;
+  overflow: auto;
+}
+.clamp {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+}

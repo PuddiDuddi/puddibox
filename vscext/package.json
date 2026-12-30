@@ -2,7 +2,7 @@
   "name": "puddibox",
   "displayName": "puddibox",
   "description": "AI coding agents in isolated containers: sessions in a dock, subscription usage in the status bar",
-  "version": "0.13.0",
+  "version": "0.13.1",
   "publisher": "local",
   "license": "MIT",
   "repository": {

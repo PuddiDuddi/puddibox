@@ -472,3 +472,40 @@ pre {
     gap: 7px;
   }
 }
+/* Long content scrolls in its own box, so the controls below it stay in reach. */
+.chips {
+  max-height: 210px;
+  overflow: auto;
+}
+.long {
+  max-height: 420px;
+  overflow: auto;
+}
+.notes,
+.error {
+  max-height: 170px;
+  overflow: auto;
+}
+nav {
+  display: flex;
+  flex-direction: column;
+}
+nav .names {
+  overflow: auto;
+  flex: 0 1 auto;
+  min-height: 90px;
+}
+nav > :not(.names) {
+  flex: none;
+}
+@media (max-width: 760px) {
+  nav {
+    flex-direction: row;
+  }
+  nav .names {
+    display: flex;
+    min-height: 0;
+    overflow: visible;
+    flex: none;
+  }
+}

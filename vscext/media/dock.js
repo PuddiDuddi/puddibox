@@ -88,6 +88,28 @@
     return d;
   }
 
+  /** Long lists show the first items and a link for the rest, so one list never fills the panel. */
+  const expanded = new Set();
+  function limited(id, items, max, draw) {
+    // One item more is as short as the link.
+    if (items.length <= max + 1) return items.map(draw);
+    const all = expanded.has(id);
+    return (all ? items : items.slice(0, max)).map(draw).concat(
+      h(
+        'button.link.rest',
+        {
+          type: 'button',
+          onclick: function () {
+            if (all) expanded.delete(id);
+            else expanded.add(id);
+            render(state);
+          },
+        },
+        all ? 'Show less' : '+ ' + (items.length - max) + ' more',
+      ),
+    );
+  }
+
   const MODE = { normal: 'Running', bypass: 'Bypass', shell: 'Shell' };
 
   let tab = saved.tab || 'Session',
@@ -242,7 +264,7 @@
           h('div', button(w.previewPort ? 'Close preview' : 'Open preview', 'preview')),
         ),
       ),
-      ports.map((p) =>
+      limited('ports', ports, 4, (p) =>
         h(
           'div.line',
           h('code', 'localhost:' + p),
@@ -258,7 +280,7 @@
     if (!others.length) return null;
     return h(
       'section.block.tight',
-      others.map((o) =>
+      limited('others', others, 3, (o) =>
         h(
           'div.line',
           h('span', { title: o.path }, h('span.muted', 'Other: '), o.name, h('span.muted', ' · ' + MODE[o.mode] + (o.since ? ' · ' + o.since : ''))),
@@ -274,7 +296,7 @@
     return h(
       'section.sessions',
       h('div.label', h('span', 'Sessions'), h('span.meta', n ? n + ' running' : 'none running')),
-      s.sessions.map((o) =>
+      limited('sessions', s.sessions, 8, (o) =>
         h(
           'div.sess' + (o.mine ? '.mine' : ''),
           h('span.dot' + (o.mode === 'bypass' || o.internet ? '.warn' : '.ok'), '●'),
@@ -358,7 +380,7 @@
   function alertBlock(s) {
     const a = s.alerts;
     if (!a) return null;
-    const items = a.items.map(function (it) {
+    const items = limited('alerts', a.items, 4, function (it) {
       const actions = [
         h(
           'button.secondary',
@@ -537,7 +559,7 @@
         button('New…', 'createImage', null, 'secondary', 'Create an image with your own packages'),
       ),
     ];
-    if (cur.description) kids.push(h('p.muted.small', cur.description));
+    if (cur.description) kids.push(h('p.muted.small.clamp', { title: cur.description }, cur.description));
     if (pending)
       kids.push(
         h(
@@ -596,8 +618,8 @@
         s.tokenStored ? button('Remove', 'removeToken', null, 'danger') : null,
       ),
     ];
-    const doms = s.domains.map(function (d) {
-      return h('div.line', h('span.mono', d.name));
+    const doms = limited('domains', s.domainLines || s.domains, 5, function (d) {
+      return h('div.line', h('span' + (d.title ? '' : '.mono'), { title: d.title || d.name }, d.name));
     });
     if (!doms.length) doms.push(h('p.muted.small', 'No domain is open. The agent reaches only its own API.'));
     // Known only with a session; each new session starts with the allowlist again.
