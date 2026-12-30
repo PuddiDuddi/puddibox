@@ -1,8 +1,11 @@
+import {registerStudio} from './studio'
 import * as vscode from 'vscode';
 import { registerCommands } from './commands';
 import { registerDock } from './dock/view';
+import { closePreview } from './preview';
 import { registerSessionIndicator } from './sessionIndicator';
 import { createSessionWatcher } from './sessions';
+import { registerReminder } from './updates';
 import { registerUsage } from './usage';
 
 export function activate(context: vscode.ExtensionContext): void {
@@ -11,8 +14,12 @@ export function activate(context: vscode.ExtensionContext): void {
   registerSessionIndicator(context, watcher);
   registerUsage(context, watcher);
   registerCommands(context, watcher);
-  registerDock(context, watcher);
+  registerDock(context, watcher);registerStudio(context,watcher);
+  registerReminder(context);
   void watcher.refresh();
 }
 
-export function deactivate(): void {}
+/** VS Code waits for this, so the forwarder container does not stay behind. */
+export function deactivate(): Promise<void> {
+  return closePreview();
+}

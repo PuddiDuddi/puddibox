@@ -14,7 +14,14 @@ export function getWsbMode(ctx: vscode.ExtensionContext, projectPath: string): W
 
 export async function setWsbMode(ctx: vscode.ExtensionContext, projectPath: string, mode: WsbMode): Promise<void> {
   const all = { ...ctx.globalState.get<Record<string, string>>(KEY, {}) };
-  if (mode === 'None') delete all[projectPath.toLowerCase()];
-  else all[projectPath.toLowerCase()] = mode;
+  all[projectPath.toLowerCase()] = mode;
   await ctx.globalState.update(KEY, all);
+}
+
+export function access(ctx: vscode.ExtensionContext, project: string) {
+  const key = project.toLowerCase(),
+    old = ctx.globalState.get<Record<string, string>>(KEY, {})[key];
+  return (
+    ctx.globalState.get<string>('puddibox.access:' + key) ?? (old === 'None' ? 'Off' : old ? 'Always' : 'Ask')
+  );
 }

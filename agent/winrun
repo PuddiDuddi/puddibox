@@ -1,7 +1,7 @@
 #!/bin/bash
 # Runs a command in the Windows Sandbox through the launcher's request queue.
 #
-# Usage: winrun [--no-sync] [--cwd <relpath>] [--timeout <sec>] -- <command string>
+# Usage: winrun [--reason <text>] [--no-sync] [--cwd <relpath>] [--timeout <sec>] -- <command string>
 #
 # The command string is run by cmd.exe inside the sandbox, in C:\work\<relpath>. The launcher
 # (on the host) validates the request; this script only writes it and waits for the answer.
@@ -14,7 +14,8 @@ OUT_DIR=/run/wsb-out
 
 usage() {
   cat >&2 <<'EOF'
-Usage: winrun [--no-sync] [--cwd <relpath>] [--timeout <sec>] -- <command string>
+Usage: winrun [--reason <text>] [--no-sync] [--cwd <relpath>] [--timeout <sec>] -- <command string>
+  --reason    why Windows is needed; the user sees it when asked for permission
   --no-sync   do not copy the project to C:\work first (reuse the earlier copy)
   --cwd       folder inside the project, default "."
   --timeout   1..3600 seconds, default 600
@@ -25,9 +26,11 @@ die() { echo "winrun: $1" >&2; exit 125; }
 sync=true
 cwd="."
 timeout_sec=600
+reason=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --no-sync) sync=false; shift ;;
+    --reason)  [ $# -ge 2 ] || { usage; exit 2; }; reason="$2"; shift 2 ;;
     --cwd)     [ $# -ge 2 ] || { usage; exit 2; }; cwd="$2"; shift 2 ;;
     --timeout) [ $# -ge 2 ] || { usage; exit 2; }; timeout_sec="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
@@ -42,6 +45,7 @@ case "$timeout_sec" in
   ''|*[!0-9]*) die "--timeout must be a number of seconds (1..3600)" ;;
 esac
 [ "$timeout_sec" -ge 1 ] && [ "$timeout_sec" -le 3600 ] || die "--timeout must be 1..3600"
+[ "${#reason}" -le 200 ] || die "--reason is longer than 200 characters"
 [ "${#command_string}" -le 8192 ] || die "the command is longer than 8192 characters; put it in a script file"
 [ -d "$REQ_DIR" ] && [ -d "$RES_DIR" ] || die "no request queue ($REQ_DIR). Start the sandbox with -WindowsSandbox Headless or Gui."
 
@@ -51,15 +55,15 @@ req="$REQ_DIR/$id.json"
 res="$RES_DIR/$id.json"
 
 # Write to a name the launcher ignores, then rename: the launcher never reads half a file.
-jq -n --arg id "$id" --arg cmd "$command_string" --arg cwd "$cwd" \
+jq -n --arg id "$id" --arg cmd "$command_string" --arg cwd "$cwd" --arg reason "$reason" \
       --argjson t "$timeout_sec" --argjson sync "$sync" \
-      '{schema: 1, id: $id, command: $cmd, cwd: $cwd, timeoutSec: $t, sync: $sync}' > "$tmp" \
+      '{schema: 1, id: $id, command: $cmd, cwd: $cwd, timeoutSec: $t, sync: $sync, reason: $reason}' > "$tmp" \
   || { rm -f "$tmp"; die "cannot write the request"; }
 mv -f "$tmp" "$req" || { rm -f "$tmp"; die "cannot queue the request"; }
 
-# The wait is longer than the command timeout: the first request starts the sandbox and syncs,
-# and requests from other terminals are served one at a time.
-deadline=$(( $(date +%s) + timeout_sec + 300 ))
+# The wait is longer than the command timeout: the user may have to allow Windows first (4 min),
+# the first request starts the sandbox and syncs, and requests from other terminals are served one at a time.
+deadline=$(( $(date +%s) + timeout_sec + 600 ))
 trap 'echo "winrun: interrupted; request $id may still run in the sandbox" >&2; exit 130' INT TERM
 while [ ! -s "$res" ]; do
   [ "$(date +%s)" -lt "$deadline" ] || die "no answer from the launcher (request $id)"

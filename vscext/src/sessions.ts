@@ -15,6 +15,9 @@ interface Classified {
 function roleOf(c: WslcContainer, labels: Record<string, string>): ContainerRole | undefined {
   const l = labels.role;
   if (l === 'agent' || l === 'api' || l === 'egress') return l;
+  // Helpers that use the egress image: preview = forwarder of preview.ts, install = temporary proxy of
+  // claude-box.ps1 -Install. Any other role is unknown here too; never guess it from the image.
+  if (l) return undefined;
   // Old sessions: the image decides, never the name (a project can be called "api-foo").
   if (/(^|\/)claude-sandbox(:|@|$)/.test(c.Image)) return 'agent';
   if (/(^|\/)claude-api-proxy(:|@|$)/.test(c.Image)) return 'api';
@@ -34,10 +37,11 @@ function idOf(c: WslcContainer, role: ContainerRole, labels: Record<string, stri
 
 function modeOf(c: WslcContainer, labels: Record<string, string>): SessionMode {
   const l = labels.mode;
-  if (l === 'claude' || l === 'bypass' || l === 'shell') return l;
+  if (l === 'normal' || l === 'bypass' || l === 'shell') return l;
+  if (l === 'claude') return 'normal'; // launchers up to 0.10
   if (/ bash"?$/.test(c.Command.trim())) return 'shell';
   if (c.Command.includes('--dangerously-skip-permissions')) return 'bypass';
-  return 'claude';
+  return 'normal';
 }
 
 /** "2026-10-23 20:19:02 +0200 GMT+2" -> Date, or undefined. */
@@ -77,13 +81,13 @@ export function groupSessions(containers: readonly WslcContainer[]): SessionInfo
     if (!agent) continue;
     const api = list.find((x) => x.role === 'api');
     const egress = list.find((x) => x.role === 'egress');
-    const auth: AuthMode = agent.labels.auth === 'token' || agent.labels.auth === 'login'
-      ? agent.labels.auth : api ? 'token' : 'login';
+    const auth: AuthMode = agent.labels.auth === 'token' || (!agent.labels.auth && api) ? 'token' : 'none';
     out.push({
       id,
       mode: modeOf(agent.c, agent.labels),
       auth,
       wsb: agent.labels.wsb === 'Headless' || agent.labels.wsb === 'Gui' || agent.labels.wsb === 'None' ? agent.labels.wsb : undefined,
+      provider: /^[a-z0-9]{1,20}$/.test(agent.labels.provider ?? '') ? agent.labels.provider : 'claude',
       image: agent.labels.image || undefined,
       projectPath: hostPathOf(agent.c.Labels),
       startedAt: parseCreatedAt(agent.c.CreatedAt),

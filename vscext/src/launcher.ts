@@ -11,11 +11,27 @@ export function launcherPath(): string {
 }
 
 /** Folder of the active editor, else the first workspace folder. Local folders only. */
+let lastFolder: string | undefined;
 export function currentProjectPath(): string | undefined {
   const uri = vscode.window.activeTextEditor?.document.uri;
-  const folder = (uri && vscode.workspace.getWorkspaceFolder(uri)) ?? vscode.workspace.workspaceFolders?.[0];
+  const folders = vscode.workspace.workspaceFolders;
+  // A webview (dock, live view) or a terminal has no text editor: stay with the last project then.
+  const folder = (uri && vscode.workspace.getWorkspaceFolder(uri))
+    ?? folders?.find((f) => f.uri.toString() === lastFolder) ?? folders?.[0];
+  lastFolder = folder?.uri.toString();
   return folder && folder.uri.scheme === 'file' ? folder.uri.fsPath : undefined;
 }
+
+// Known before the first status read; the launcher then reports the list of agent/providers.
+let hosts = ['api.anthropic.com', 'api.openai.com'];
+/** API hosts of all agents. They stay closed: a request with an attacker's key would carry code out. */
+export const apiHosts = (): string[] => hosts;
+/** Would this allowlist entry open one of them? Same rule as Test-ApiDomain in lib/providers.ps1. */
+export const isApiDomain = (d: string): boolean => {
+  const x = d.replace(/^\./, '');
+  // Subdomains too: some APIs have regional hosts such as eu.api.openai.com.
+  return hosts.some((h) => x === h || x.endsWith(`.${h}`) || (d.startsWith('.') && h.endsWith(d)));
+};
 
 const STATUS_TTL_MS = 30_000;
 const cache = new Map<string, { at: number; value: ProjectStatus | null; error?: string }>();
@@ -53,7 +69,14 @@ export function getProjectStatus(projectPath: string, force = false): Promise<Pr
         if (!err) {
           try {
             const o = JSON.parse(String(stdout).trim());
-            if (isStatus(o)) value = o;
+            if (isStatus(o)) {
+              if (!Array.isArray(o.features)) o.features = [];
+              if (typeof o.stateDir !== 'string') delete o.stateDir;
+              if (!Array.isArray(o.providers)) delete o.providers;
+              const h = o.providers?.map((p) => p.apiHost).filter((x) => typeof x === 'string' && /^[a-z0-9.-]+$/.test(x));
+              if (h?.length) hosts = h;
+              value = o;
+            }
           } catch { /* invalid output */ }
           if (!value) error = 'The launcher printed no valid -Status -Json output. It may be an older version.';
         } else {

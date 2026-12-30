@@ -1,27 +1,26 @@
 <#
 .SYNOPSIS
-  Starts Claude Code for a project folder inside an isolated WSL container (wslc).
+  Starts an AI coding agent (Claude Code, Codex) for a project folder inside an isolated WSL container (wslc).
 
 .DESCRIPTION
   - The project folder is bind-mounted at /workspace.
-  - /workspace/.venv is overlaid with a per-project volume: the agent gets its own Linux venv
-    and never sees or touches your Windows .venv.
-  - .git, .vscode and .claude are mounted read-only (hooks, git config, VS Code tasks and
-    Claude hooks run on your host, so the agent must not be able to change them).
+  - With Python in the image, or an existing .venv, /workspace/.venv is overlaid with a
+    per-project volume: the agent never sees or touches your Windows .venv.
+  - .git, .vscode and the settings folder of the agent (.claude, .codex) are mounted read-only:
+    git config, VS Code tasks and agent hooks run on your host.
     Without a .git folder, or with a .git file (worktree, submodule), the launcher refuses to
     start unless you pass -GitWritable.
   - Network: the agent sits on an internal network with no route out. The only exit is a squid
     proxy that allows HTTPS to an allowlist of domains. The container verifies this at startup
     and refuses to start if it is not true.
-  - Claude login, settings and the uv cache are per project (no shared state between projects).
-  - Token mode: with a token from "claude setup-token" in Windows Credential Manager (-SetToken),
-    the agent gets only a placeholder. An API proxy container holds the real token and adds it
-    to each request. api.anthropic.com is then closed for the agent, so a request with an
-    attacker's API key cannot carry data out. Without a stored token, the agent logs in with
-    /login and keeps the login in its config volume.
+  - Agent settings, conversations and caches are per project (no shared state between projects).
+  - The token or API key of the agent is in Windows Credential Manager (-SetToken). The agent gets
+    only a placeholder: an API proxy container holds the real key and adds it to each request.
+    The API hosts of all known agents are closed for the agent, so a request with an attacker's
+    key cannot carry data out. Without a stored key only -Shell starts.
   - Windows Sandbox (optional, -WindowsSandbox Headless|Gui): the agent gets the "winrun"
     command. The launcher runs each request in a disposable Windows Sandbox without network.
-    The agent never reaches wsb.exe. See README, section "Windows Sandbox".
+    The agent never reaches wsb.exe. See AGENTS.md, section "Windows Sandbox".
   - After the session the launcher lists every new or changed file that Windows tools execute
     or trust (a nested .git, conftest.py, pyproject.toml, .bat, links, ...). If the session was
     killed, the list is shown at the next start for the same project.
@@ -29,19 +28,23 @@
 .EXAMPLE
   .\claude-box.ps1                       # current folder, normal permission prompts
   .\claude-box.ps1 -Path D:\proj\foo -Bypass
-  .\claude-box.ps1 -Shell                # bash in the same sandbox instead of Claude
+  .\claude-box.ps1 -Shell                # bash in the same sandbox instead of the agent
+  .\claude-box.ps1 -Provider codex       # another agent; the default is chosen in Setup > Settings
   .\claude-box.ps1 -AllowDomain github.com,.githubusercontent.com   # also opens an exfiltration path
   .\claude-box.ps1 -Continue             # continue the last conversation
   .\claude-box.ps1 -Resume               # pick a conversation to resume
-  .\claude-box.ps1 -ClaudeArgs '--model opus --append-system-prompt "be brief"'
+  .\claude-box.ps1 -AgentArgs '--model opus --append-system-prompt "be brief"'
   .\claude-box.ps1 -ConfigVolume claude-config   # share login and settings between projects
   .\claude-box.ps1 -Pause                # wait for Enter at the end (for a separate window)
-  .\claude-box.ps1 -SetToken             # store a "claude setup-token" token, used by all projects
-  .\claude-box.ps1 -RemoveToken          # delete the stored token (back to /login per project)
-  .\claude-box.ps1 -NoToken              # this session only: ignore the stored token, use /login
+  .\claude-box.ps1 -SetToken             # store the token or API key of the agent, used by all projects
+  .\claude-box.ps1 -RemoveToken          # delete the stored token (also with -Provider)
   .\claude-box.ps1 -Path D:\proj\foo -Status -Json   # project id, names and state; changes nothing
   .\claude-box.ps1 -WindowsSandbox Headless      # the agent can run Windows commands with "winrun"
+  .\claude-box.ps1 -WindowsSandbox Headless -WindowsSandboxAsk   # the same, after the user allows it in VS Code
   .\claude-box.ps1 -Image claude-sandbox:web    # agent image with more tools, see agent\images
+  .\claude-box.ps1 -Install ffmpeg,libgtk-3-0    # Debian packages for the running sandbox of this project
+  .\claude-box.ps1 -RootShell                    # root terminal with internet in the running sandbox
+  .\claude-box.ps1 -WinTools Add -ToolId astral-sh.uv   # tool for Windows Sandbox from winget; also List, Search, Info, Updates, Remove
   .\claude-box.ps1 -Timing                       # print the time of each start step
   .\claude-box.ps1 -TestWindowsSandbox [-WindowsSandbox Gui]   # start a sandbox, run ver, stop it
 #>
@@ -59,22 +62,38 @@ param(
     [string]$ConfigVolume = "",
     [switch]$Resume,
     [switch]$Continue,
-    [string]$ClaudeArgs = "",
+    [Alias('ClaudeArgs')]
+    [string]$AgentArgs = "",
+    # File name in agent\providers. Empty: the choice in settings.json, else claude.
+    [string]$Provider = "",
     [switch]$Pause,
     [switch]$SetToken,
     [switch]$RemoveToken,
-    [switch]$NoToken,
     [switch]$Status,
     [switch]$Json,
     [ValidateSet('None', 'Headless', 'Gui')]
     [string]$WindowsSandbox = 'None',
+    [switch]$WindowsSandboxAsk,
     [switch]$Timing,
-    [switch]$TestWindowsSandbox
+    [switch]$TestWindowsSandbox,
+    [string[]]$Install = @(),
+    [switch]$RootShell,
+    # The question of the agent (ask-install) that -Install or -RootShell answers.
+    [string]$RequestId = '',
+    # Tools for Windows Sandbox from winget (lib\wintools.ps1). Needs no project.
+    [ValidateSet('', 'List', 'Search', 'Info', 'Updates', 'Add', 'Remove')]
+    [string]$WinTools = '',
+    [string]$ToolId = '',
+    [string]$ToolQuery = ''
 )
 
 $ErrorActionPreference = 'Stop'
 
 . (Join-Path $PSScriptRoot 'lib\wsb.ps1')
+. (Join-Path $PSScriptRoot 'lib\settings.ps1')
+. (Join-Path $PSScriptRoot 'lib\providers.ps1')
+$DataDir = Get-DataDir
+$Agent = Get-Provider $Provider
 
 # -Timing: one line per start step, with the time since the previous step.
 $TimingWatch = [Diagnostics.Stopwatch]::StartNew()
@@ -95,16 +114,6 @@ trap {
     break
 }
 
-# Domains Claude Code needs (https://code.claude.com/docs/en/network-config) plus PyPI for uv.
-# ".x" means x and all subdomains. Never list both "x" and ".x".
-$DefaultDomains = @(
-    'api.anthropic.com',
-    '.claude.ai',            # claude.ai login, downloads.claude.ai
-    '.claude.com',           # claude.com, platform.claude.com (OAuth), sso, docs
-    'pypi.org',
-    'files.pythonhosted.org'
-)
-
 # Files that Windows runs or trusts WITHOUT the user reading them, and that have no place in
 # normal work: the git diff does not show them, or they hide in folders nobody opens. Ordinary
 # project files (pyproject.toml, conftest.py, package.json, ...) are left to the git diff.
@@ -112,7 +121,8 @@ $DefaultDomains = @(
 # the project, with '/' separators. The root .git is handled separately (config, hooks, info).
 $ReviewPattern = '(?ix)
     (^|/)\.git(/|$)
-  | (^|/)\.(vscode|claude)(/|$)
+  | (^|/)\.(vscode|claude|codex|gemini)(/|$)
+  | ^\.venv$
   | \.code-workspace$
   | (^|/)\.env[^/]*$
   | (^|/)(sitecustomize|usercustomize)\.py$
@@ -125,7 +135,8 @@ function Get-ReviewReason([string]$Path, [string]$Value) {
     if ($Path -match '^\.git/') { return 'Git settings or hooks. Windows git runs them.' }
     if ($Path -match '(^|/)\.git(/|$)') { return 'Nested git repository. Windows git and VS Code run commands from its config.' }
     if ($Path -match '(^|/)\.vscode(/|$)|\.code-workspace$') { return 'VS Code settings or tasks. VS Code runs them on Windows.' }
-    if ($Path -match '(^|/)\.claude(/|$)') { return 'Claude Code settings. Its hooks run when you start Claude on Windows.' }
+    if ($Path -match '(^|/)\.(claude|codex|gemini)(/|$)') { return 'Settings of an AI agent. Its hooks run when you start that agent on Windows.' }
+    if ($Path -eq '.venv') { return 'New Python environment. VS Code can start programs from it on Windows.' }
     if ($Path -match '(^|/)\.env[^/]*$') { return 'Environment file. The Python extension loads it for runs and tests (PYTHONSTARTUP, PYTHONPATH).' }
     if ($Path -match '\.pth$|(^|/)(sitecustomize|usercustomize)\.py$') { return 'Python runs this at every start.' }
     if ($Path -match '\.py[co]$') { return 'Compiled Python. The sandbox writes none, so the agent made it on purpose.' }
@@ -215,6 +226,7 @@ function Get-ReviewSnapshot([string]$Root) {
                 continue
             }
             if ($item.PSIsContainer) {
+                if ($r -eq '.venv') { $snap[$r] = 'dir' }
                 if (-not $rel -and $prune -contains $item.Name) { continue }
                 if ($r -match $ReviewPattern) { $snap[$r] = 'dir' }
                 $stack.Push($r)
@@ -249,8 +261,7 @@ function Read-ReviewSnapshot([string]$File) {
 
 # Windows Credential Manager (generic credential, this user on this machine). Same store as
 # gh, glab and Git Credential Manager; Windows encrypts it with DPAPI for the current user.
-$TokenTarget = 'puddibox:claude-oauth-token'
-$TokenPlaceholder = 'sk-ant-oat01-puddibox-placeholder'
+$TokenTarget = $Agent.credentialTarget
 
 function Initialize-CredApi {
     if ('PuddiboxCred' -as [type]) { return }
@@ -350,19 +361,20 @@ function Save-LastReview([string]$File, [string]$Kind, [object[]]$Changes, [int]
 if ($SetToken -and $RemoveToken) { throw "Use -SetToken or -RemoveToken, not both." }
 if ($SetToken) {
     Initialize-CredApi
-    Write-Host "Run 'claude setup-token' on Windows (or in any terminal with a browser) and paste the token."
+    Write-Host "$($Agent.name) ($($Agent.vendor)). $($Agent.credentialHelp)"
     $secure = Read-Host -AsSecureString "Token"
     $token = ([Net.NetworkCredential]::new('', $secure).Password).Trim()
-    if ($token -notmatch '^sk-ant-oat[0-9A-Za-z_-]+$') { throw "This is not a token from 'claude setup-token' (sk-ant-oat...)." }
-    [PuddiboxCred]::Write($TokenTarget, 'claude-setup-token', $token)
+    $format = Get-CredentialFormat $Agent $token
+    if (-not $format) { throw "This does not look like a key for $($Agent.name). $($Agent.credentialHelp)" }
+    [PuddiboxCred]::Write($TokenTarget, "puddibox $($Agent.id)", $token)
     $token = $null
-    Write-Host "Token stored in Windows Credential Manager as '$TokenTarget'. All projects use it from the next start."
+    Write-Host "Stored: $($format.kind). It is in Windows Credential Manager as '$TokenTarget', and all projects use it from the next start."
     exit 0
 }
 if ($RemoveToken) {
     Initialize-CredApi
     if ([PuddiboxCred]::Delete($TokenTarget)) { Write-Host "Token removed." } else { Write-Host "No stored token." }
-    Write-Host "Also revoke it on claude.ai if it may have leaked."
+    Write-Host "Also revoke it at $($Agent.vendor) if it may have leaked."
     exit 0
 }
 
@@ -371,9 +383,16 @@ if ($RemoveToken) {
 if ($TestWindowsSandbox) {
     Assert-WsbAvailable
     $testMode = if ($WindowsSandbox -eq 'None') { 'Headless' } else { $WindowsSandbox }
-    $rc = Invoke-WsbSelfTest (Join-Path $env:USERPROFILE 'puddibox\state') $testMode
+    $rc = Invoke-WsbSelfTest (Join-Path $DataDir 'state') $testMode
     if ($Pause) { [void](Read-Host 'Press Enter to close') }
     exit $rc
+}
+
+# ---- Tools for Windows Sandbox (no project, no container) ----------------------------------
+
+if ($WinTools) {
+    . (Join-Path $PSScriptRoot 'lib\wintools.ps1')
+    exit (Invoke-WinTools $DataDir $WinTools $ToolId $ToolQuery)
 }
 
 # ---- Arguments ---------------------------------------------------------------------------
@@ -399,13 +418,19 @@ $AgentName  = "claude-$Id"
 $ProxyName  = "claude-proxy-$Id"
 $ApiName    = "claude-api-$Id"
 $NetName    = "claude-int-$Id"
+$PreviewName = "claude-preview-$Id"   # port forwarder that the extension starts for a web preview
+$InstallName = "claude-install-$Id"   # temporary proxy of -Install and -RootShell
 $VenvVol    = "claude-venv-$Id"
 # Per project: a shared volume would let one project plant hooks, commands or poisoned
 # packages for all others, and read their conversation history.
 $UvCacheVol = "claude-uv-cache-$Id"
-if (-not $ConfigVolume) { $ConfigVolume = "claude-config-$Id" }
+if (-not $ConfigVolume) { $ConfigVolume = "$($Agent.id)-config-$Id" }
 
-$StateDir = Join-Path $env:USERPROFILE 'puddibox\state'
+$StateDir = Join-Path $DataDir 'state'
+# -Status changes nothing, and the extension asks it about the home folder when no project is open.
+if (-not $Status -and "$DataDir\".StartsWith("$($Project.TrimEnd('\'))\", [StringComparison]::OrdinalIgnoreCase)) {
+    throw "The data folder $DataDir is inside the project, where the agent could change it. Choose another one in Setup > Settings."
+}
 # Earlier versions kept the state in %LOCALAPPDATA%\claude-sandbox. Move this project's files once.
 $OldStateDir = Join-Path $env:LOCALAPPDATA 'claude-sandbox'
 if (-not $Status -and (Test-Path -LiteralPath $OldStateDir)) {
@@ -417,6 +442,13 @@ if (-not $Status -and (Test-Path -LiteralPath $OldStateDir)) {
 }
 $PendingReview = Join-Path $StateDir "$Id.review.json"
 $LastReview = Join-Path $StateDir "$Id.last-review.json"
+
+# The open question of the broker (-WindowsSandboxAsk), or $null.
+function Get-WsbAsk([string]$File) {
+    try { $a = [IO.File]::ReadAllText($File) | ConvertFrom-Json } catch { return $null }
+    if ($a.schema -ne 1 -or ([DateTime]$a.expiresAt).ToUniversalTime() -lt (Get-Date).ToUniversalTime()) { return $null }
+    return $a
+}
 
 # ---- Status (no side effects: no wslc, no images, no files written) ------------------------
 
@@ -435,13 +467,22 @@ if ($Status) {
         network       = $NetName
         volumes       = [ordered]@{ config = $ConfigVolume; venv = $VenvVol; uvCache = $UvCacheVol }
         tokenStored   = $stored
+        provider      = $Agent.id
+        providers     = @(Get-Providers | ForEach-Object {
+            [ordered]@{ id = $_.id; name = $_.name; apiHost = $_.apiHost; usage = [bool]$_.usage; asks = [bool]$_.asks; projectDir = $_.projectDir
+                tokenStored = ($null -ne [PuddiboxCred]::Read($_.credentialTarget)) }
+        })
         reviewPending = [bool]((Test-Path -LiteralPath $PendingReview) -or
                                (Test-Path -LiteralPath (Join-Path $OldStateDir "$Id.review.json")))
         images        = [ordered]@{ agent = $Image; egressProxy = $ProxyImage; apiProxy = $ApiProxyImage }
         lastReview    = $last
+        # What this launcher can do, so that the extension never passes an unknown parameter.
+        features      = @('gui', 'windowsSandboxAsk', 'install', 'winTools', 'providers')
+        stateDir      = (Join-Path $StateDir $Id)
         windowsSandbox = [ordered]@{
             wsbAvailable = [bool](Get-WsbExe)
             lockHeldBy   = (Get-WsbLockHolder (Join-Path $StateDir 'wsb.lock'))
+            ask          = (Get-WsbAsk (Join-Path $StateDir "$Id\wsb-ask.json"))
             running      = $(if (Get-WsbExe) { $r = Get-WsbRunning; if ($null -eq $r) { $null } else { @($r).Count -gt 0 } } else { $false })
         }
     }
@@ -455,6 +496,7 @@ if ($Status) {
         Write-Host "Egress proxy:   $ProxyName"
         Write-Host "Network:        $NetName"
         Write-Host "Volumes:        $ConfigVolume, $VenvVol, $UvCacheVol"
+        Write-Host "Agent program:  $($Agent.name)"
         Write-Host "Token stored:   $stored"
         Write-Host "Review pending: $($info.reviewPending)"
         if ($last) { Write-Host "Last review:    $($last.at), $(@($last.changes).Count) change(s)" }
@@ -465,12 +507,90 @@ if ($Status) {
     exit 0
 }
 
+# ---- Install something in the running sandbox ---------------------------------------------
+#
+# -Install: Debian packages, without questions. -RootShell: a terminal for the user. Both get their
+# own way to the internet: a second proxy that exists only meanwhile and wants a random password.
+# The agent does not have it, so its network does not change.
+
+if ($Install -or $RootShell) {
+    if ($Install -and $RootShell) { throw "Use -Install or -RootShell, not both." }
+    $packages = @($Install | ForEach-Object { $_ -split '[,\s]+' } | Where-Object { $_ })
+    foreach ($p in $packages) {
+        # The same rule as tools-ctl. A name that ends with "-" would mean "remove" to apt.
+        if ($p -cnotmatch '^[a-z0-9]([a-z0-9+.-]{0,98}[a-z0-9+.])?$') { throw "Not a Debian package name: $p" }
+    }
+    if ($Install -and ($packages.Count -lt 1 -or $packages.Count -gt 20)) { throw "Give 1 to 20 package names." }
+    if ($RequestId -and $RequestId -cnotmatch '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$') { throw "Bad -RequestId." }
+    if (-not (Invoke-WslcQuiet exec -u claude $AgentName /usr/local/bin/tools-ctl status)) {
+        throw "No running sandbox for this project, or its image is too old (run Build-ClaudeSandbox.ps1)."
+    }
+    function Set-RequestState([string]$State) {
+        if ($RequestId) { $null = Invoke-WslcQuiet exec -u 0 $AgentName /usr/local/bin/tools-ctl state $RequestId $State }
+    }
+    $mutex = New-Object Threading.Mutex($false, "Local\puddibox-install-$Id")
+    $mine = $false
+    try { $mine = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $mine = $true }
+    if (-not $mine) { throw "Another installation or terminal is open for this project. Finish it first." }
+    $rc = 1
+    $result = 'failed'
+    $guard = $null
+    $saved = @{ PUDDIBOX_INSTALL_PASSWORD = $env:PUDDIBOX_INSTALL_PASSWORD; http_proxy = $env:http_proxy }
+    try {
+        Set-RequestState 'started'
+        Remove-WslcContainer $InstallName
+        $bytes = New-Object byte[] 24
+        $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+        try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
+        $password = ([BitConverter]::ToString($bytes) -replace '-', '').ToLowerInvariant()
+        # Passed by variable name only, never on a command line.
+        $env:PUDDIBOX_INSTALL_PASSWORD = $password
+        $proxyId = wslc run -d --rm --name $InstallName --label "puddibox.id=$Id" --label 'puddibox.role=install' -e PUDDIBOX_INSTALL_PASSWORD $ProxyImage | Select-Object -Last 1
+        Assert-Wslc "install proxy run"
+        $env:PUDDIBOX_INSTALL_PASSWORD = $saved.PUDDIBOX_INSTALL_PASSWORD
+        # A closed terminal window kills this launcher without "finally". This hidden process then closes
+        # the proxy (by container id, never a newer one) and answers the agent, which would wait on.
+        $clean = "try { Wait-Process -Id $PID -ErrorAction Stop } catch { }; "
+        if ("$proxyId".Trim() -match '^[0-9a-f]{12,64}$') { $clean += "wslc container stop -t 1 $("$proxyId".Trim()); " }
+        if ($RootShell) { $clean += "wslc exec -u 0 $AgentName /usr/local/bin/tools-ctl close-shell; " }
+        if ($RequestId) {
+            $endState = $(if ($RootShell) { 'done' } else { 'failed' })
+            $clean += "wslc exec -u 0 $AgentName /usr/local/bin/tools-ctl state $RequestId $endState"
+        }
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($clean))
+        $guard = Start-Process powershell.exe -WindowStyle Hidden -PassThru -ArgumentList '-NoProfile', '-NonInteractive', '-EncodedCommand', $encoded
+        wslc network connect $NetName $InstallName; Assert-Wslc "install proxy network connect"
+        # An old proxy image ignores the password and allows nothing.
+        Wait-ContainerReady @(@{ Name = $InstallName; Pattern = 'Accepting HTTP Socket connections'; Fail = 'allowlist empty|FATAL' }) 30
+        $env:http_proxy = "http://install:${password}@${InstallName}:3128"
+        if ($RootShell) {
+            wslc exec -it -u 0 -w /root -e http_proxy $AgentName /usr/local/bin/tools-ctl shell
+            # The exit code is that of the last command the user typed; it says nothing.
+            $rc = 0
+            $result = 'done'
+        } else {
+            wslc exec -u 0 -w / -e http_proxy $AgentName /usr/local/bin/tools-ctl install @packages
+            $rc = $LASTEXITCODE
+            if ($rc -eq 0) { $result = 'installed' }
+        }
+    } finally {
+        $env:PUDDIBOX_INSTALL_PASSWORD = $saved.PUDDIBOX_INSTALL_PASSWORD
+        $env:http_proxy = $saved.http_proxy
+        Remove-WslcContainer $InstallName
+        Set-RequestState $result
+        if ($guard) { try { $guard.Kill() } catch { } }
+        $mutex.ReleaseMutex()
+        $mutex.Dispose()
+    }
+    exit $rc
+}
+
 # One sandbox per project at a time. A stopped leftover can be removed; a running one cannot
 # (assumes "wslc container rm" refuses a running container, like docker).
 if (Invoke-WslcQuiet container inspect $AgentName) {
     $null = Invoke-WslcQuiet container rm $AgentName
     if (Invoke-WslcQuiet container inspect $AgentName) {
-        throw "A sandbox for this project is already running ($AgentName). Close it first, or ask Claude there to run your command."
+        throw "A sandbox for this project is already running ($AgentName). Close it first, or ask the agent there to run your command."
     }
 }
 
@@ -480,22 +600,24 @@ if ((Get-WslcOutput network create '--help') -notmatch '--internal') {
     throw "This wslc has no 'network create --internal'; the agent cannot be isolated. Run 'wsl --update'."
 }
 
-if ($WindowsSandbox -ne 'None') { Assert-WsbAvailable }
+if ($WindowsSandboxAsk -and $WindowsSandbox -ne 'None') {
+    # Only an offer, so a missing Windows Sandbox must not stop the session.
+    try { Assert-WsbAvailable } catch { Write-Warning "$_ This session has no winrun."; $WindowsSandbox = 'None' }
+} elseif ($WindowsSandbox -ne 'None') { Assert-WsbAvailable }
 
-$token = $null
-if (-not $NoToken) {
-    Initialize-CredApi
-    $token = [PuddiboxCred]::Read($TokenTarget)
-    if ($token) {
-        $token = $token.Trim()
-        if ($token -notmatch '^sk-ant-oat[0-9A-Za-z_-]+$') {
-            throw "The stored '$TokenTarget' is not a token from 'claude setup-token'. Run -SetToken again, or -NoToken."
-        }
-    }
+Initialize-CredApi
+$token = [PuddiboxCred]::Read($TokenTarget)
+$format = $null
+if ($token) {
+    $token = $token.Trim()
+    $format = Get-CredentialFormat $Agent $token
+    if (-not $format) { throw "The stored key '$TokenTarget' does not fit $($Agent.name). Run -SetToken again." }
+} elseif (-not $Shell) {
+    throw "No token or API key for $($Agent.name) is stored. Store it in Setup > Settings, or run .\claude-box.ps1 -Provider $($Agent.id) -SetToken."
 }
 $TokenMode = [bool]$token
-$LabelMode = if ($Shell) { 'shell' } elseif ($Bypass) { 'bypass' } else { 'claude' }
-$LabelAuth = if ($TokenMode) { 'token' } else { 'login' }
+$LabelMode = if ($Shell) { 'shell' } elseif ($Bypass) { 'bypass' } else { 'normal' }
+$LabelAuth = if ($TokenMode) { 'token' } else { 'none' }
 # Tag of our own image ("local", "web", ...). A label, because the image column of a container
 # shows only an id after the image is rebuilt.
 $LabelImage = if ($Image -match '^claude-sandbox:([a-z0-9-]+)$') { $Matches[1] } else { 'custom' }
@@ -512,6 +634,16 @@ foreach ($img in $images) {
         $buildArg = if ($img -match '^claude-sandbox:(?!local$)([a-z0-9-]+)$') { " -Images $($Matches[1])" } else { '' }
         throw "Image '$img' not found. Run .\Build-ClaudeSandbox.ps1$buildArg first."
     }
+}
+
+# What Build-ClaudeSandbox.ps1 found in the image. Unknown for a custom image; the start checks in
+# the container then decide.
+$ImageInfo = $null
+if ($LabelImage -ne 'custom') {
+    try { $ImageInfo = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $DataDir "state\images\$LabelImage.json") | ConvertFrom-Json } catch { }
+}
+if ($ImageInfo -and @($ImageInfo.agents | ForEach-Object { $_.id }) -cnotcontains $Agent.id) {
+    throw "$($Agent.name) is not in the image '$LabelImage' yet. Rebuild the images (Rebuild in VS Code, or .\Build-ClaudeSandbox.ps1)."
 }
 
 Write-Timing 'image check'
@@ -531,8 +663,18 @@ if (-not $gitIsDir -and -not $GitWritable) {
 $gitReadOnly = $gitIsDir -and -not $GitWritable
 
 # Mount points that must exist on the host so they can be overlaid / mounted read-only.
-$mountDirs = @('.venv', '.vscode')
-if (-not $ClaudeDirWritable) { $mountDirs += '.claude' }
+# A project without Python gets no .venv folder; the review reports one that appears.
+$UseVenv = (Test-Path -LiteralPath (Join-Path $Project '.venv')) -or -not $ImageInfo -or
+    @($ImageInfo.languages | ForEach-Object { $_.name }) -contains 'Python'
+$mountDirs = @('.vscode')
+if ($UseVenv) { $mountDirs += '.venv' }
+# Settings folders of agents: the one of this agent always, those of others when they are there.
+$agentDirs = @()
+if (-not $ClaudeDirWritable) {
+    $agentDirs = @(Get-Providers | Where-Object { $_.id -eq $Agent.id -or (Test-Path -LiteralPath (Join-Path $Project $_.projectDir) -PathType Container) } |
+        ForEach-Object { $_.projectDir })
+    $mountDirs += $agentDirs
+}
 foreach ($d in $mountDirs) {
     $p = Join-Path $Project $d
     if (-not (Test-Path -LiteralPath $p)) {
@@ -541,12 +683,11 @@ foreach ($d in $mountDirs) {
     }
 }
 
-# Token mode: the agent reaches the Claude API only through the API proxy.
-$baseDomains = if ($TokenMode) { $DefaultDomains | Where-Object { $_ -ne 'api.anthropic.com' } } else { $DefaultDomains }
-$domains = @($baseDomains + ($AllowDomain | ForEach-Object { $_ -split ',' }) |
+# No domain is open by default. The agent reaches its API only through the API proxy.
+$domains = @(($AllowDomain | ForEach-Object { $_ -split ',' }) |
     ForEach-Object { $_.Trim().ToLowerInvariant() } | Where-Object { $_ } | Select-Object -Unique)
-if ($TokenMode -and ($domains -contains 'api.anthropic.com' -or $domains -contains '.api.anthropic.com' -or $domains -contains '.anthropic.com')) {
-    throw "Token mode closes api.anthropic.com for the agent. Remove it from -AllowDomain, or use -NoToken."
+foreach ($d in $domains) {
+    if (Test-ApiDomain $d) { throw "The domain $d would open the API of an agent, and code could leave through it. Remove it from the allowed domains." }
 }
 # squid does not accept a domain that a ".suffix" entry already covers.
 $domains = @($domains | Where-Object {
@@ -572,6 +713,8 @@ if (Test-Path -LiteralPath $PendingReview) {
 
 Remove-WslcContainer $ProxyName
 Remove-WslcContainer $ApiName
+Remove-WslcContainer $PreviewName
+Remove-WslcContainer $InstallName
 $null = Invoke-WslcQuiet network rm $NetName
 
 Write-Timing 'review + cleanup'
@@ -579,7 +722,7 @@ Write-Timing 'review + cleanup'
 # Windows Sandbox: per-project queue folders (empty at every start) and the broker settings.
 $WsbCfg = $null
 if ($WindowsSandbox -ne 'None') {
-    $WsbCfg = New-WsbConfig $Id $Project $StateDir $WindowsSandbox (Join-Path $env:USERPROFILE 'puddibox\wintools')
+    $WsbCfg = New-WsbConfig $Id $Project $StateDir $WindowsSandbox (Join-Path $DataDir 'wintools') ([bool]$WindowsSandboxAsk)
     Initialize-WsbFolders $WsbCfg
     # A dead launcher may have left a sandbox that its lock names. Only that one is stopped.
     [void](Clear-WsbStaleLock $WsbCfg.LockFile)
@@ -612,16 +755,17 @@ try {
     Write-Timing 'egress proxy run'
 
     if ($TokenMode) {
-        # The token goes to wslc by variable name only, never on a command line. The variable
-        # is set for this process only for the run command, then the earlier value comes back.
-        $savedToken = $env:CLAUDE_CODE_OAUTH_TOKEN
+        # The key goes to wslc by variable name only, never on a command line. The variable is
+        # set for this process only for the run command.
+        $apiProfile = [ordered]@{ host = $Agent.apiHost; paths = @($Agent.paths); header = $format.header; prefix = $format.prefix; beta = $format.beta }
+        $env:API_PROFILE = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($apiProfile | ConvertTo-Json -Compress)))
         try {
-            $env:CLAUDE_CODE_OAUTH_TOKEN = $token
+            $env:API_CREDENTIAL = $token
             $apiLabels = Get-PuddiboxLabel api
-            wslc run -d --name $ApiName @apiLabels -e CLAUDE_CODE_OAUTH_TOKEN $ApiProxyImage | Out-Null
+            wslc run -d --name $ApiName @apiLabels -e API_CREDENTIAL -e API_PROFILE $ApiProxyImage | Out-Null
             Assert-Wslc "API proxy run"
         } finally {
-            $env:CLAUDE_CODE_OAUTH_TOKEN = $savedToken
+            $env:API_CREDENTIAL = $null
             $token = $null
         }
         Write-Timing 'api proxy run'
@@ -634,89 +778,102 @@ try {
     if ($TokenMode) { $ready += @{ Name = $ApiName; Pattern = 'api-proxy: listening'; Fail = 'api-proxy: FATAL|Traceback' } }
     Wait-ContainerReady $ready 30
     Write-Timing 'proxies ready'
-    Write-Host "Egress allowlist: $($domains -join ', ')"
-    if ($TokenMode) {
-        Write-Host "Claude API: token mode, through $ApiUrl (the agent has no token)"
-    } else {
-        Write-Host "Claude API: /login mode (no stored token; see -SetToken)"
-    }
+    Write-Host "Allowed domains: $(if ($domains) { $domains -join ', ' } else { 'none' })"
+    if ($TokenMode) { Write-Host "$($Agent.name): $($format.kind), through $ApiUrl (the agent does not have it)" }
+    else { Write-Host "Shell without an API: no key for $($Agent.name) is stored" }
 
-    $agentArgs = @(
+    $runArgs = @(
         '--rm', '-it',
         '--name', $AgentName,
         '--label', "puddibox.id=$Id", '--label', 'puddibox.role=agent',
-        '--label', "puddibox.mode=$LabelMode", '--label', "puddibox.auth=$LabelAuth",
-        '--label', "puddibox.wsb=$WindowsSandbox", '--label', "puddibox.image=$LabelImage",
+        '--label', "puddibox.mode=$LabelMode", '--label', "puddibox.auth=$LabelAuth", '--label', "puddibox.provider=$($Agent.id)",
+        '--label', "puddibox.wsb=$WindowsSandbox", '--label', "puddibox.wsbask=$(if ($WsbCfg -and $WindowsSandboxAsk) { '1' } else { '0' })", '--label', "puddibox.image=$LabelImage",
         '--network', $NetName,
+        # Chromium needs more shared memory than the default 64 MB. The process limit counts all
+        # sandboxes together (same user id), so it only stops a runaway.
+        '--shm-size', '1g', '--ulimit', 'nproc=16384',
         '-e', "HTTPS_PROXY=$ProxyUrl", '-e', "HTTP_PROXY=$ProxyUrl", '-e', "NO_PROXY=$NoProxy",
         '-e', "https_proxy=$ProxyUrl", '-e', "http_proxy=$ProxyUrl", '-e', "no_proxy=$NoProxy",
         '-e', 'EGRESS_MODE=proxy',
         '-e', "GIT_READONLY=$(if ($gitReadOnly) { '1' } else { '0' })",
         '-e', 'VSCODE_READONLY=1',
-        '-e', "CLAUDE_DIR_READONLY=$(if ($ClaudeDirWritable) { '0' } else { '1' })",
+        '-e', "AGENT=$($Agent.id)",
+        '-e', "PROJECT_DIRS_READONLY=$($agentDirs -join ' ')",
+        '-e', "VENV_VOLUME=$(if ($UseVenv) { '1' } else { '0' })",
+        '-e', "API_HOSTS=$((Get-Providers | ForEach-Object { $_.apiHost }) -join ' ')",
         # Order matters: the project first, then the paths nested inside it.
         '-v', "${Project}:/workspace",
-        '-v', "${VenvVol}:/workspace/.venv",
         '-v', "$(Join-Path $Project '.vscode'):/workspace/.vscode:ro"
     )
+    if ($UseVenv) { $runArgs += @('-v', "${VenvVol}:/workspace/.venv", '-v', "${UvCacheVol}:/home/claude/.cache/uv") }
     if ($WsbCfg) {
         # Outside /workspace, so nothing shows up in diffs or in the post-session review.
         # The queue is writable (requests); the sandbox output is read-only for the agent.
-        $agentArgs += @('-e', 'WINQ=1',
+        $runArgs += @('-e', 'WINQ=1',
             '-v', "$($WsbCfg.WinqDir):/run/winq",
             '-v', "$($WsbCfg.OutDir):/run/wsb-out:ro")
     }
     if ($TokenMode) {
-        # The placeholder makes Claude Code use the subscription; the API proxy replaces it.
-        # check-egress.sh tests the egress proxy with claude.ai, as api.anthropic.com is closed.
-        $agentArgs += @(
-            '-e', "ANTHROPIC_BASE_URL=$ApiUrl",
-            '-e', "CLAUDE_CODE_OAUTH_TOKEN=$TokenPlaceholder",
-            '-e', 'EGRESS_ALLOWED_TEST_HOST=claude.ai'
+        # The placeholder makes the agent start; the API proxy replaces it.
+        $runArgs += @(
+            '-e', "API_PROXY_URL=$ApiUrl",
+            '-e', "$($Agent.baseUrl.env)=$ApiUrl$($Agent.baseUrl.suffix)",
+            '-e', "$($format.env)=$($format.placeholder)"
         )
     }
-    if (-not $ClaudeDirWritable) {
-        $agentArgs += @('-v', "$(Join-Path $Project '.claude'):/workspace/.claude:ro")
-    }
+    foreach ($d in $agentDirs) { $runArgs += @('-v', "$(Join-Path $Project $d):/workspace/${d}:ro") }
     if ($gitReadOnly) {
-        $agentArgs += @('-v', "${gitDir}:/workspace/.git:ro")
+        $runArgs += @('-v', "${gitDir}:/workspace/.git:ro")
     }
-    $agentArgs += @(
-        '-v', "${ConfigVolume}:/home/claude/.claude",
-        '-v', "${UvCacheVol}:/home/claude/.cache/uv",
+    $runArgs += @(
+        '-v', "${ConfigVolume}:$($Agent.configDir)",
         '-w', '/workspace',
         $Image
     )
 
+    $addPrompt = ''
     if ($Shell) {
-        $agentArgs += @('bash')
+        $runArgs += @('bash')
     } else {
-        $agentArgs += @('claude')
-        if ($Bypass)   { $agentArgs += @('--dangerously-skip-permissions') }
-        if ($Resume)   { $agentArgs += @('--resume') }
-        if ($Continue) { $agentArgs += @('--continue') }
+        $runArgs += @($Agent.command)
+        if ($Resume)   { $runArgs += @($Agent.resume) }
+        if ($Continue) { $runArgs += @($Agent.continue) }
+        $runArgs += @(if ($Bypass) { $Agent.bypass } else { $Agent.normal })
         # Split on whitespace, but keep "double quoted" parts as one argument.
         $userArgs = @()
-        foreach ($m in [regex]::Matches($ClaudeArgs, '"([^"]*)"|(\S+)')) {
+        foreach ($m in [regex]::Matches($AgentArgs, '"([^"]*)"|(\S+)')) {
             $userArgs += $(if ($m.Groups[1].Success) { $m.Groups[1].Value } else { $m.Groups[2].Value })
         }
+        # Added to the system prompt. Single lines without double quotes: Windows PowerShell 5.1
+        # passes quotes in native arguments badly.
+        $prompts = @('GUI and browser tests run in this Linux container, with any language or toolkit. Prefer the headless mode of the toolkit or test tool if it has one. ' +
+            'When a test needs real windows, use: gui-run <command> (runs it on a virtual X11 display; it blocks until the program ends), then xdotool for input and gui-shot [label] for a screenshot. ' +
+            'The user sees frames in VS Code: after a visual change add one with gui-shot, or with gui-shot --file <png> for an image that a test tool made. ' +
+            'Browsers and Electron work only with --no-sandbox, because the container is the sandbox. ' +
+            'If a Debian package is missing, run: ask-install --reason <short why> <package>... It asks the user and waits; the package is there at once and until the session ends. Give that shell call a timeout of 600000 ms, because a stopped command withdraws the question. For languages use their own package manager first; a language that is missing here belongs in an image, so tell the user to add it in Setup > Images. ' +
+            'After GUI work say that it was tested on Linux and that Windows look, dialogs and DPI were not checked.')
         if ($WsbCfg) {
-            # One line without double quotes: Windows PowerShell 5.1 passes quotes in native
-            # arguments badly. If the user also gave --append-system-prompt, join the two texts.
-            $winPrompt = 'Windows Sandbox is available. Run Windows commands (cmd.exe syntax) with: winrun [--no-sync] [--cwd <relpath>] [--timeout <sec>] -- <command>. ' +
+            $prompts += 'Windows Sandbox is available. Use it only for what Linux cannot test (Windows APIs, native dialogs, installers, .exe builds). Run Windows commands (cmd.exe syntax) with: winrun --reason <short why> [--no-sync] [--cwd <relpath>] [--timeout <sec>] -- <command>. ' +
                 'It is a separate Windows VM without network. By default the project is copied to C:\work before each run (changes in C:\work are discarded by the next copy; --no-sync reuses the copy). ' +
-                'Write output files to C:\out (you see them read-only in /run/wsb-out). Tools are in C:\tools if present. ' +
+                'Write output files to C:\out (you see them read-only in /run/wsb-out). Tools are in C:\tools if present (dir C:\tools); programs there are in PATH. Folders in C:\tools\_installers hold setup files: when a test needs one, run its install.cmd once per session; further switches can follow. ' +
                 'To send files to Windows (a wheelhouse, for example) put them in /run/winq/files; they appear as C:\files. ' +
                 'winrun prints the output and exits with the exit code of the command (125 = the launcher refused the request).'
-            $idx = [array]::IndexOf($userArgs, '--append-system-prompt')
-            if ($idx -ge 0 -and $idx + 1 -lt $userArgs.Count) {
-                $userArgs[$idx + 1] = $userArgs[$idx + 1] + ' ' + $winPrompt
-            } else {
-                $userArgs += @('--append-system-prompt', $winPrompt)
-            }
+            if ($WindowsSandboxAsk) { $prompts += 'The first winrun asks the user for permission and waits up to 4 minutes, so give that shell call a timeout of 600000 ms. If it is refused, do not try again.' }
         }
-        $agentArgs += $userArgs
+        $addPrompt = $prompts -join ' '
+        # Subcommands (claude mcp list) reject the option.
+        $flag = $Agent.instructionsFlag
+        $isSubcommand = $userArgs.Count -and $Agent.subcommands -ccontains $userArgs[0]
+        if ($flag -and -not $isSubcommand) {
+            # If the user also gave the option, join the two texts.
+            $idx = [array]::IndexOf($userArgs, $flag)
+            if ($idx -ge 0 -and $idx + 1 -lt $userArgs.Count) { $userArgs[$idx + 1] = $userArgs[$idx + 1] + ' ' + $addPrompt }
+            else { $userArgs += @($flag, $addPrompt) }
+        }
+        $runArgs += $userArgs
     }
+    # By name only, like the key: agents without a command line option read it at the start.
+    $env:PUDDIBOX_INSTRUCTIONS = $addPrompt
     Write-Timing 'agent args'
 
     if ($WsbCfg) {
@@ -726,7 +883,7 @@ try {
     }
     Write-Timing 'ready to run agent'
 
-    wslc run @agentArgs
+    wslc run -e PUDDIBOX_INSTRUCTIONS @runArgs
     $exitCode = $LASTEXITCODE
 }
 finally {
@@ -735,6 +892,8 @@ finally {
     if ($WsbBroker) { Stop-WsbBroker $WsbBroker }
     Remove-WslcContainer $ProxyName
     Remove-WslcContainer $ApiName
+    Remove-WslcContainer $PreviewName
+    Remove-WslcContainer $InstallName
     $null = Invoke-WslcQuiet network rm $NetName
     $reviewChanges = @()
     $reviewFailed = $false
@@ -748,7 +907,7 @@ finally {
     }
 }
 # -Pause waits only when there is something to read: review changes, a failed review, or an
-# unusual exit. 0 = Claude exited, 130 = Ctrl+C, 137/143 = stopped (SIGKILL/SIGTERM).
+# unusual exit. 0 = the agent exited, 130 = Ctrl+C, 137/143 = stopped (SIGKILL/SIGTERM).
 # Errors before this point stop at the trap above.
 if ($Pause) {
     if ($reviewChanges.Count -or $leftoverChanges.Count -or $reviewFailed -or $exitCode -notin 0, 130, 137, 143) {

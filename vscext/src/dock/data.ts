@@ -1,13 +1,17 @@
 import * as path from 'path';
 import * as vscode from 'vscode';
 import * as fs from 'fs';
-import * as os from 'os';
 import { AgentImage, getAgentImage, imageRef, listAgentImages } from '../agentImage';
 import { getExtraDomains } from '../allowlist';
-import { DEFAULT_DOMAINS } from '../liveAllowlist';
+import { isInternetOpen } from '../internet';
+import { sessionName } from '../names';
+import { lastUpdate, updatedText } from '../updates';
+import { agentInImage, agentName, chosenProvider } from '../provider';
+import { WebServers, previewPort, webServers } from '../preview';
 import { FileChange, listChanges } from '../gitChanges';
+import { dataDir, isLocalFolder } from '../home';
 import { isChange, openAlerts } from '../reviewState';
-import { WsbMode, getWsbMode } from '../wsbMode';
+import { access, WsbMode, getWsbMode } from '../wsbMode';
 import { currentProjectPath, getProjectStatus, launcherPath, statusError } from '../launcher';
 import { runWslc } from '../wslc';
 import { LastReview, ProjectStatus, ReviewChange, SessionInfo, SessionMode, SessionWatcher } from '../types';
@@ -31,7 +35,15 @@ export interface DockState {
   /** The launcher lives inside a sandboxed project folder (rule 6). */
   launcherInProject?: string;
   session?: { mode: SessionMode; auth: string; since?: string; containers: { role: string; name: string }[] };
-  others: { id: string; mode: SessionMode; since?: string; agent: string }[];
+  /** Web servers in the running session, and the port that the preview shows. */
+  web?: WebServers & { previewPort?: number };
+  /** Whether the running session reaches every site. Absent when unknown or without a session. */
+  internetOpen?: boolean;
+  /** All running sessions, the one of this project first. */
+  sessions: { id: string; name: string; path?: string; mode: SessionMode; provider: string; image?: string; internet?: boolean; since?: string; agent: string; mine: boolean; canOpen: boolean }[];
+  /** The chosen agent. Absent with an older launcher. */
+  provider?: { id: string; name: string; inImage: boolean; asks: boolean };
+  providers?: { id: string; name: string }[];
   /** Uncommitted changes. Absent without a git repository in the project folder. */
   changes?: { total: number; files: FileChange[] };
   /** Open alerts of the last review (checked or deleted ones are gone). */
@@ -51,6 +63,8 @@ export interface DockState {
   volumes: { kind: VolumeKind; label: string; name: string; removable: boolean }[];
   tokenStored: boolean;
   images: { state: 'ok' | 'missing' | 'unknown'; built: string; missing: string[] };
+  /** Set when the last full update of the images is 7 days old or more. */
+  updateDue?: string;
   /** Agent image of this project. Absent when the project status is unknown. */
   agentImage?: {
     selected: string;
@@ -60,7 +74,9 @@ export interface DockState {
   };
   domains: { name: string; note: string }[];
   /** Absent with a launcher that does not report Windows Sandbox. */
+  features?:string[];
   windowsSandbox?: {
+ policy?:string;
     available: boolean; running: boolean; lockHeldBy: string | null; mode: WsbMode; hasLog: boolean;
     /** Mode of the running session of this project; undefined without a session. */
     sessionMode?: WsbMode;
@@ -115,7 +131,7 @@ function isInside(file: string, folder: string): boolean {
   return f === d || f.startsWith(d.endsWith(path.sep) ? d : d + path.sep);
 }
 
-async function listImages(): Promise<Map<string, string> | null> {
+export async function listImages(): Promise<Map<string, string> | null> {
   const r = await runWslc(['image', 'list', '--format', 'json']);
   if (r.code !== 0) return null;
   const map = new Map<string, string>();
@@ -136,7 +152,7 @@ async function listImages(): Promise<Map<string, string> | null> {
 /** Broker log of a project: %USERPROFILE%\puddibox\state\<id>\wsb-broker.log. The id comes from the launcher. */
 export function wsbLogPath(id: string): string | undefined {
   if (!/^[a-z0-9][a-z0-9_.-]{0,60}$/.test(id) || id.includes('..')) return undefined;
-  return path.join(os.homedir(), 'puddibox', 'state', id, 'wsb-broker.log');
+  return path.join(dataDir, 'state', id, 'wsb-broker.log');
 }
 
 function wsbInfo(ctx: vscode.ExtensionContext, project: string, st: ProjectStatus): DockState['windowsSandbox'] {
@@ -146,7 +162,7 @@ function wsbInfo(ctx: vscode.ExtensionContext, project: string, st: ProjectStatu
   const lock = typeof w.lockHeldBy === 'string' && /^[a-z0-9_.-]{1,60}$/.test(w.lockHeldBy) ? w.lockHeldBy : null;
   const log = wsbLogPath(st.id);
   return {
-    available: w.wsbAvailable === true, running: w.running === true, lockHeldBy: lock,
+    policy:st.features?.includes('windowsSandboxAsk')?access(ctx,project):undefined, available: w.wsbAvailable === true, running: w.running === true, lockHeldBy: lock,
     mode: getWsbMode(ctx, project), hasLog: !!log && fs.existsSync(log),
   };
 }
@@ -165,7 +181,7 @@ export async function buildDockState(ctx: vscode.ExtensionContext, watcher: Sess
     version: String(ctx.extension.packageJSON.version),
     theme: cfg.get<string>('dock.theme') === 'vscode' ? 'vscode' : 'atrament',
     terminalIntegrated: cfg.get<string>('terminal') === 'integrated',
-    others: [],
+    sessions: [],
     volumes: [],
     tokenStored: false,
     images: { state: 'unknown', built: '', missing: [] },
@@ -176,7 +192,7 @@ export async function buildDockState(ctx: vscode.ExtensionContext, watcher: Sess
   if (!project) {
     shownReview = undefined;
     base.problem = { title: 'No project folder open', detail: 'Open a local folder to start a sandbox.', settings: false };
-    base.others = running.map(otherRow);
+    base.sessions = await rows(ctx, running);
     return base;
   }
   const st = await getProjectStatus(project, force);
@@ -187,12 +203,13 @@ export async function buildDockState(ctx: vscode.ExtensionContext, watcher: Sess
       detail: `${statusError(project) ?? 'unknown error'} (${launcherPath()})`,
       settings: true,
     };
-    base.others = running.map(otherRow);
+    base.sessions = await rows(ctx, running);
     return base;
   }
+  base.features=Array.isArray(st.features)?st.features:[];
   const mine = running.find((s) => s.id === st.id);
   const idle = !mine;
-  base.project = { name: path.basename(project) || project, path: project, id: st.id };
+  base.project = { name: sessionName(ctx, st.id, path.basename(project) || project), path: project, id: st.id };
   const folders = new Set<string>([project]);
   for (const s of running) if (s.projectPath) folders.add(s.projectPath);
   base.launcherInProject = [...folders].find((f) => isInside(launcherPath(), f));
@@ -205,7 +222,9 @@ export async function buildDockState(ctx: vscode.ExtensionContext, watcher: Sess
       containers: rows.filter((r): r is [string, string] => !!r[1]).map(([role, name]) => ({ role, name })),
     };
   }
-  base.others = running.filter((s) => s.id !== st.id).map(otherRow);
+  if (mine) base.web = { ...(webServers(mine.agentContainer) ?? { open: [], loopback: [] }), previewPort: previewPort(mine.id) };
+  if (mine) base.internetOpen = await isInternetOpen(mine);
+  base.sessions = await rows(ctx, running, st);
 
   shownReview = undefined;
   const r = st.lastReview;
@@ -238,12 +257,14 @@ export async function buildDockState(ctx: vscode.ExtensionContext, watcher: Sess
 
   base.volumes = VOLUME_KINDS.map((k) => ({ kind: k, label: VOLUME_LABEL[k], name: st.volumes[k], removable: idle }));
   base.tokenStored = st.tokenStored;
+  base.providers = st.providers?.map((p) => ({ id: p.id, name: p.name }));
 
   if (force || !imageCache || Date.now() - imageCache.at > IMAGE_TTL_MS) imageCache = { at: Date.now(), value: await listImages() };
   const found = imageCache.value;
   const options = listAgentImages();
   const selected = getAgentImage(ctx, project, options);
   const agentRef = imageRef(selected);
+  if (st.provider) base.provider = { id: st.provider, name: agentName(st, st.provider), inImage: agentInImage(selected, st.provider), asks: chosenProvider(st)?.asks !== false };
   base.agentImage = {
     selected,
     options: options.map((o) => ({ ...o, built: found ? found.has(imageRef(o.name)) : undefined })),
@@ -255,16 +276,27 @@ export async function buildDockState(ctx: vscode.ExtensionContext, watcher: Sess
     base.images = { state: missing.length ? 'missing' : 'ok', built: found.get(agentRef) ?? '', missing };
   }
 
-  base.domains = DEFAULT_DOMAINS.map((d) => ({
-    name: d,
-    note: d === 'api.anthropic.com' && st.tokenStored ? 'only via api-proxy' : 'default',
-  }));
   for (const d of getExtraDomains(ctx, project, st.id)) base.domains.push({ name: d, note: 'project' });
+  const updated = lastUpdate();
+  if (updated?.due) base.updateDue = updatedText(updated);
   base.windowsSandbox = wsbInfo(ctx, project, st);
   if (base.windowsSandbox && mine) base.windowsSandbox.sessionMode = mine.wsb ?? 'None';
   return base;
 }
 
-function otherRow(s: SessionInfo): DockState['others'][number] {
-  return { id: s.id, mode: s.mode, since: hhmm(s.startedAt), agent: s.agentContainer };
+async function rows(ctx: vscode.ExtensionContext, running: SessionInfo[], st?: ProjectStatus): Promise<DockState['sessions']> {
+  const all = await Promise.all(running.map(async (s) => ({
+    id: s.id,
+    name: sessionName(ctx, s.id, s.projectPath ? path.basename(s.projectPath) : s.id),
+    path: s.projectPath,
+    mode: s.mode,
+    provider: agentName(st, s.provider),
+    image: s.image,
+    internet: await isInternetOpen(s),
+    since: hhmm(s.startedAt),
+    agent: s.agentContainer,
+    mine: s.id === st?.id,
+    canOpen: s.id !== st?.id && isLocalFolder(s.projectPath),
+  })));
+  return all.sort((a, b) => Number(b.mine) - Number(a.mine) || a.name.localeCompare(b.name));
 }

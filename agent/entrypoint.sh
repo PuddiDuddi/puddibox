@@ -4,7 +4,9 @@
 # Env (set by claude-box.ps1):
 #   GIT_READONLY=1          /workspace/.git must be read-only
 #   VSCODE_READONLY=1       /workspace/.vscode must be read-only
-#   CLAUDE_DIR_READONLY=1   /workspace/.claude must be read-only
+#   AGENT=claude            the agent of this session, a file in agent/providers; empty = shell only
+#   PROJECT_DIRS_READONLY   folders in /workspace that must be read-only (.claude .codex)
+#   VENV_VOLUME=1           /workspace/.venv must be a volume of its own
 #   EGRESS_MODE=proxy       verify proxy-only egress (default); "none" skips the check
 #   WINQ=1                  Windows Sandbox queue: /run/winq writable, /run/wsb-out read-only
 set -euo pipefail
@@ -15,9 +17,15 @@ fail() { echo "sandbox: FAIL, $1" >&2; exit 1; }
 [ "$(id -u)" = "0" ] \
   || fail "the container must start as root (it verifies the sandbox, then drops to user claude)"
 
+[[ "${AGENT:-}" =~ ^[a-z0-9]*$ ]] || fail "bad AGENT"
+provider=/usr/local/share/puddibox/providers/${AGENT:-none}.sh
+if [ -n "${AGENT:-}" ] && ! grep -q "^$AGENT=" /usr/local/share/puddibox/agents; then
+  fail "the agent '$AGENT' is not in this image; rebuild the images"
+fi
+
 # 1. .venv must be its own volume. Otherwise the agent would write into the Windows venv
 #    on the bind mount, which VS Code later executes on the host.
-awk '$2 == "/workspace/.venv" { found = 1 } END { exit !found }' /proc/mounts \
+[ "${VENV_VOLUME:-1}" != 1 ] || awk '$2 == "/workspace/.venv" { found = 1 } END { exit !found }' /proc/mounts \
   || fail "/workspace/.venv is not a separate volume; refusing to start"
 
 # 2. Paths the host executes or trusts must be read-only.
@@ -31,7 +39,7 @@ check_ro() {
 }
 [ "${GIT_READONLY:-1}" = "1" ] && check_ro /workspace/.git
 [ "${VSCODE_READONLY:-1}" = "1" ] && check_ro /workspace/.vscode
-[ "${CLAUDE_DIR_READONLY:-1}" = "1" ] && check_ro /workspace/.claude
+for d in ${PROJECT_DIRS_READONLY:-}; do check_ro "/workspace/$d"; done
 
 # 2b. Windows Sandbox queue. The sandbox output must not be writable by the agent: the launcher
 #     and the user read it as results of the sandbox, not as agent files.
@@ -49,7 +57,8 @@ fi
 #    folders on the volume itself (-xdev), and -h never follows a link, so a link that the agent
 #    plants cannot redirect the chown to a file outside the volume.
 rmdir /workspace/.venv/lost+found 2>/dev/null || true
-for vol in /workspace/.venv "$CLAUDE_CONFIG_DIR" "$UV_CACHE_DIR"; do
+for vol in /workspace/.venv "$CLAUDE_CONFIG_DIR" "$CODEX_HOME" "$UV_CACHE_DIR"; do
+  [ -d "$vol" ] || continue
   find "$vol" -xdev \( -type f -o -type d \) ! -user claude -exec chown -h claude:claude {} +
 done
 
@@ -60,31 +69,22 @@ case "${EGRESS_MODE:-proxy}" in
   *)     fail "unknown EGRESS_MODE '${EGRESS_MODE}'" ;;
 esac
 
-# 5. Token mode: mark onboarding as done. Onboarding tests the connection to api.anthropic.com
-#    directly (not through ANTHROPIC_BASE_URL), which is closed in token mode, and then asks
-#    for a login although CLAUDE_CODE_OAUTH_TOKEN is set. Runs as claude, because the agent
-#    controls this volume and could plant a link there for root to follow.
-if [ -n "${ANTHROPIC_BASE_URL:-}" ] && [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then
-  setpriv --reuid=claude --regid=claude --init-groups --no-new-privs -- python3 -I -c '
-import json, os, sys
-p = os.path.join(os.environ["CLAUDE_CONFIG_DIR"], ".claude.json")
-try:
-    with open(p) as f:
-        cfg = json.load(f)
-except FileNotFoundError:
-    cfg = {}
-except (OSError, ValueError) as e:
-    sys.exit(f"sandbox: WARNING, cannot read {p}: {e}")
-if cfg.get("hasCompletedOnboarding") is not True:
-    cfg["hasCompletedOnboarding"] = True
-    with open(p, "w") as f:
-        json.dump(cfg, f, indent=2)
-' || true
+# 5. What this agent needs before it starts (config files, onboarding).
+[ -z "${AGENT:-}" ] || "$provider" start
+
+# 6. Java does not read HTTPS_PROXY. Its own settings file works for every Java program; the
+#    container is thrown away after the session, so nothing has to be undone.
+if [[ "${HTTPS_PROXY:-}" =~ ^http://([A-Za-z0-9._-]+):([0-9]+)$ ]]; then
+  for f in /etc/java-*-openjdk/net.properties /usr/lib/jvm/*/conf/net.properties; do
+    [ -f "$f" ] && ! grep -q '^https.proxyHost=' "$f" || continue
+    printf '\n%s.proxyHost=%s\n%s.proxyPort=%s\n' \
+      https "${BASH_REMATCH[1]}" https "${BASH_REMATCH[2]}" http "${BASH_REMATCH[1]}" http "${BASH_REMATCH[2]}" >> "$f"
+  done
 fi
 
 echo "sandbox: checks passed, starting as user claude"
 
-# 6. Drop to the unprivileged user with no capabilities and no way to regain them.
+# 7. Drop to the unprivileged user with no capabilities and no way to regain them.
 exec setpriv --reuid=claude --regid=claude --init-groups \
      --inh-caps=-all --bounding-set=-all --no-new-privs \
      -- "$@"

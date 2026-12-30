@@ -1,3 +1,4 @@
+import { imageName } from './recipes';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
@@ -11,7 +12,7 @@ const KEY = 'puddibox.agentImage';
 export const STANDARD_IMAGE = 'local';
 
 /** Same rule as Build-ClaudeSandbox.ps1. */
-const NAME_RE = /^(?!(?:local|latest|base)$)(?!.*-tools$)[a-z0-9][a-z0-9-]{0,30}$/;
+const NAME_RE = imageName;
 
 export interface AgentImage {
   /** Image tag: "local", or the folder name in agent/images. */
@@ -25,17 +26,21 @@ export function imageRef(name: string): string {
 
 /** The standard image, then every agent/images/<name>/Dockerfile next to the launcher. */
 export function listAgentImages(): AgentImage[] {
-  const out: AgentImage[] = [{ name: STANDARD_IMAGE, description: 'Python, uv, git' }];
+  const out: AgentImage[] = [{ name: STANDARD_IMAGE, description: 'git, a virtual display and common tools, no programming language. Create an image to add one.' }];
   const dir = imagesDir();
   let names: string[];
   try {
+    if (!externalImages()) return out;
     names = fs.readdirSync(dir).filter((n) => NAME_RE.test(n)).sort();
   } catch {
     return out; // launcher without extra images
   }
   for (const name of names) {
     try {
-      const text = fs.readFileSync(path.join(dir, name, 'Dockerfile'), 'utf8');
+      const file=dockerfile(name)
+      const st=fs.lstatSync(file)
+      if(!st.isFile()||st.size>1048576||fs.lstatSync(path.dirname(file)).isSymbolicLink()) continue
+      const text=fs.readFileSync(file,'utf8')
       const m = /^#[ \t]*description:[ \t]*(.+)$/im.exec(text);
       out.push({ name, description: m ? m[1].trim().slice(0, 200) : '' });
     } catch { /* no Dockerfile in this folder */ }
@@ -49,11 +54,24 @@ export function getAgentImage(ctx: vscode.ExtensionContext, projectPath: string,
   return v && images.some((i) => i.name === v) ? v : STANDARD_IMAGE;
 }
 
-function imagesDir(): string {
+export function imagesDir(): string {
   return path.join(path.dirname(launcherPath()), 'agent', 'images');
 }
 
-function dockerfile(name: string): string {
+export function externalImages():boolean{
+ const dir=imagesDir()
+ if(!path.isAbsolute(dir))return false
+ for(const part of [path.dirname(launcherPath()),path.dirname(dir),dir]){
+ if(fs.existsSync(part)&&fs.lstatSync(part).isSymbolicLink())return false
+ }
+ return !(vscode.workspace.workspaceFolders??[]).some(f=>{
+ if(f.uri.scheme!=='file')return false
+ const rel=path.relative(f.uri.fsPath,dir)
+ return !path.isAbsolute(rel)&&rel!=='..'&&!rel.startsWith('..'+path.sep)
+ })
+}
+
+export function dockerfile(name: string): string {
   return path.join(imagesDir(), name, 'Dockerfile');
 }
 
@@ -64,44 +82,8 @@ export function imageOfFile(file: string): string | undefined {
 }
 
 export async function editAgentImage(name: string): Promise<void> {
-  if (!NAME_RE.test(name)) return;
+  if (!listAgentImages().some(i=>i.name===name)||!NAME_RE.test(name)) return;
   await vscode.window.showTextDocument(vscode.Uri.file(dockerfile(name)), { preview: false });
-}
-
-const TEMPLATE = `# description: describe the image here, the dock shows this line
-#
-# Tools added to the standard image. Remove the parts you do not need, save, then rebuild.
-# No USER or ENTRYPOINT here: Claude Code and the sandbox checks are added after this file.
-ARG BASE_IMAGE=claude-sandbox:base
-FROM \${BASE_IMAGE}
-
-# Debian packages, one per line.
-RUN apt-get update \\
- && apt-get install -y --no-install-recommends \\
-      file \\
- && rm -rf /var/lib/apt/lists/*
-
-# Python packages for the default python3 (the project .venv does not see them).
-# RUN uv pip install --system --break-system-packages --no-cache --compile-bytecode \\
-#       requests \\
-#  && chmod -R a+rX /opt/uv-python
-`;
-
-/** Asks for a name, creates agent/images/<name>/Dockerfile and opens it. Returns the name. */
-export async function newAgentImage(): Promise<string | undefined> {
-  const name = await vscode.window.showInputBox({
-    title: 'New agent image',
-    prompt: 'Name: a-z, 0-9 and "-". The Dockerfile opens next.',
-    validateInput: (v) => {
-      if (!NAME_RE.test(v)) return 'Use a-z, 0-9 and "-", at most 31 characters. Not local, latest, base or *-tools.';
-      return fs.existsSync(path.join(imagesDir(), v)) ? 'This image already exists.' : undefined;
-    },
-  });
-  if (!name) return undefined;
-  fs.mkdirSync(path.dirname(dockerfile(name)), { recursive: true });
-  fs.writeFileSync(dockerfile(name), TEMPLATE, { flag: 'wx' });
-  await editAgentImage(name);
-  return name;
 }
 
 export async function setAgentImage(ctx: vscode.ExtensionContext, projectPath: string, name: string): Promise<void> {

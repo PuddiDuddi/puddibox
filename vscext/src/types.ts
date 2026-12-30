@@ -1,22 +1,38 @@
 import * as vscode from 'vscode';
 
-export type SessionMode = 'claude' | 'bypass' | 'shell';
-export type AuthMode = 'token' | 'login';
+export type SessionMode = 'normal' | 'bypass' | 'shell';
+export type AuthMode = 'token' | 'none';
 export type ContainerRole = 'agent' | 'api' | 'egress';
 
 /** Output of `claude-box.ps1 -Path <p> -Status -Json` (schema 1). */
 export interface ProjectStatus {
   schema: 1;
+  features?: string[]; stateDir?: string; windowsSandbox?: {wsbAvailable?:boolean; running?:boolean};
   project: string;
   id: string;
   containers: { agent: string; apiProxy: string; egressProxy: string };
   network: string;
   volumes: { config: string; venv: string; uvCache: string };
+  /** For the chosen agent. */
   tokenStored: boolean;
+  /** Id of the chosen agent, and all agents in agent/providers. Absent with an older launcher. */
+  provider?: string;
+  providers?: Provider[];
   reviewPending: boolean;
   images: { agent: string; egressProxy: string; apiProxy: string };
   /** Last finished review, from %USERPROFILE%\puddibox\state\<id>.last-review.json. */
   lastReview?: LastReview | null;
+}
+
+export interface Provider {
+  id: string;
+  name: string;
+  apiHost: string;
+  /** The API reports subscription usage. */
+  usage: boolean;
+  /** Asks the user before commands, unless started with Bypass. */
+  asks?: boolean;
+  tokenStored: boolean;
 }
 
 export interface ReviewChange {
@@ -61,6 +77,8 @@ export interface SessionInfo {
   startedAt?: Date;
   /** Windows Sandbox mode of the session (label puddibox.wsb), if the launcher set it. */
   wsb?: 'None' | 'Headless' | 'Gui';
+  /** Id of the agent (label puddibox.provider). */
+  provider: string;
   /** Tag of the agent image (label puddibox.image): "local", "web", ... or "custom". */
   image?: string;
   agentContainer: string;

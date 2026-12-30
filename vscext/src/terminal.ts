@@ -24,7 +24,14 @@ async function ensureExists(file: string, what: string): Promise<boolean> {
   return false;
 }
 
-function launch(psArgs: string[], title: string, pause: boolean): void {
+/** Terminal of the session per project folder; its title does not follow a rename. */
+const terminals = new Map<string, vscode.Terminal>();
+export function sessionTerminal(project: string): vscode.Terminal | undefined {
+  const t = terminals.get(project.toLowerCase());
+  return t && t.exitStatus === undefined ? t : undefined;
+}
+
+function launch(psArgs: string[], title: string, pause: boolean, project?: string): void {
   if (useWindowsTerminal()) {
     // wt.exe reads ';' in argv as a command separator.
     if (psArgs.some((a) => a.includes(';')) || title.includes(';')) {
@@ -41,14 +48,15 @@ function launch(psArgs: string[], title: string, pause: boolean): void {
     return;
   }
   const term = vscode.window.createTerminal({ name: title, shellPath: 'powershell.exe', shellArgs: psArgs });
+  if (project) terminals.set(project.toLowerCase(), term);
   term.show();
 }
 
 /** Runs claude-box.ps1 with args in a new Windows Terminal window or the VS Code terminal. */
-export async function runLauncher(args: string[], title: string): Promise<void> {
+export async function runLauncher(args: string[], title: string, project?: string): Promise<void> {
   const launcher = launcherPath();
   if (!(await ensureExists(launcher, 'launcher'))) return;
-  launch([...PS_BASE, '-File', launcher, ...args], title, true);
+  launch([...PS_BASE, '-File', launcher, ...args], title, true, project);
 }
 
 /** Runs another script from the puddibox folder (Build-ClaudeSandbox.ps1). It has no -Pause. */

@@ -13,12 +13,12 @@ export function wslcPath(): string {
 }
 
 /** Runs wslc without a shell. Never rejects: a failure gives a non-zero code. */
-export function runWslc(args: string[], opts: { timeoutMs?: number } = {}): Promise<RunResult> {
+export function runWslc(args: string[], opts: { timeoutMs?: number; maxBuffer?: number } = {}): Promise<RunResult> {
   return new Promise((resolve) => {
     execFile(
       wslcPath(),
       args,
-      { shell: false, windowsHide: true, timeout: opts.timeoutMs ?? 15000, maxBuffer: 8 * 1024 * 1024 },
+      { shell: false, windowsHide: true, timeout: opts.timeoutMs ?? 15000, maxBuffer: opts.maxBuffer ?? 8 * 1024 * 1024 },
       (err, stdout, stderr) => {
         const code = err ? (typeof (err as NodeJS.ErrnoException).code === 'number' ? Number((err as NodeJS.ErrnoException).code) : 1) : 0;
         resolve({ code, stdout: String(stdout), stderr: String(stderr) });

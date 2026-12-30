@@ -1,23 +1,24 @@
-"""Credential-injecting proxy for the Claude API.
+"""Credential-injecting proxy for the API of one agent (Anthropic, OpenAI, ...).
 
-The agent sends plain HTTP to this proxy with a placeholder token. The proxy replaces the
-authentication headers with the real subscription token and forwards the request to
-https://api.anthropic.com. The real token never enters the agent container. A request with
-an attacker's API key cannot reach the attacker's account: the proxy always overwrites the
-credentials.
+The agent sends plain HTTP to this proxy with a placeholder key. The proxy replaces the
+authentication headers with the real key and forwards the request to the API host of the
+profile. The real key never enters the agent container. A request with an attacker's key cannot
+reach the attacker's account: the proxy always overwrites the credentials.
 
 Env:
-  CLAUDE_CODE_OAUTH_TOKEN  real token from "claude setup-token". Removed from os.environ at
-                           start, so child processes do not get it. It stays in
-                           /proc/<pid>/environ of this process; the agent has no access to
-                           this container.
-  API_PROXY_PORT           listen port (default 8080)
+  API_CREDENTIAL  real token or API key. Removed from os.environ at start, so child processes do
+                  not get it. It stays in /proc/<pid>/environ of this process; the agent has no
+                  access to this container.
+  API_PROFILE     base64 of a JSON object: host, paths, header, prefix, beta
+                  (from agent/providers/<id>.json)
+  API_PROXY_PORT  listen port (default 8080)
 
 Usage: from the anthropic-ratelimit-unified-* response headers the proxy logs one line,
 "api-proxy: usage {json}", when the validated values change and at least every
 USAGE_REPEAT_S while requests run, so the log timestamp shows the age. No other header is logged.
 """
 
+import base64
 import http.client
 import json
 import math
@@ -28,12 +29,8 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import NamedTuple
 
-UPSTREAM_HOST = "api.anthropic.com"
-OAUTH_BETA = "oauth-2025-04-20"
-# Only the model endpoints. Other paths on api.anthropic.com accept the same token and can,
-# for example, mint an API key and return it to the caller.
-ALLOWED_PREFIXES = ("/v1/messages",)
 MAX_BODY = 64 * 1024 * 1024
 CHUNK = 16 * 1024
 WORD = re.compile(r"[a-z_]{1,32}")
@@ -53,24 +50,76 @@ HOP_BY_HOP = {
     "upgrade",
 }
 # Request headers the proxy sets itself.
-REPLACED = HOP_BY_HOP | {"host", "authorization", "x-api-key", "content-length"}
+# Every known way to send a key, whatever the profile uses.
+REPLACED = HOP_BY_HOP | {
+    "host",
+    "authorization",
+    "x-api-key",
+    "api-key",
+    "x-goog-api-key",
+    "openai-organization",
+    "openai-project",
+    "cookie",
+    "content-length",
+}
 
 
 def log(msg: str) -> None:
     print(f"api-proxy: {msg}", file=sys.stderr, flush=True)
 
 
-def load_token() -> str:
-    token = os.environ.pop("CLAUDE_CODE_OAUTH_TOKEN", "").strip()
-    if not token.startswith("sk-ant-oat"):
-        log(
-            "FATAL, CLAUDE_CODE_OAUTH_TOKEN is missing or is not a token from 'claude setup-token'"
+class Profile(NamedTuple):
+    host: str
+    # Only the model endpoints. Other paths accept the same key and can, for example, mint
+    # another key, read files or show the billing.
+    paths: tuple[str, ...]
+    header: str
+    prefix: str
+    beta: str
+
+
+def load_profile() -> Profile:
+    try:
+        raw = json.loads(base64.b64decode(os.environ.get("API_PROFILE", "")))
+        p = Profile(
+            str(raw["host"]),
+            tuple(str(x) for x in raw["paths"]),
+            str(raw["header"]),
+            str(raw["prefix"]),
+            str(raw["beta"]),
         )
+    except (ValueError, KeyError, TypeError) as e:
+        log(f"FATAL, API_PROFILE is not valid: {type(e).__name__}")
         sys.exit(1)
-    return token
+    if (
+        not re.fullmatch(r"[a-z0-9-]+(\.[a-z0-9-]+)+", p.host)
+        or not p.paths
+        or not all(re.fullmatch(r"(/[a-z0-9]+)+", x) for x in p.paths)
+        or p.header.lower() not in REPLACED
+    ):
+        log("FATAL, API_PROFILE has a bad host, path or header")
+        sys.exit(1)
+    return p
 
 
-TOKEN = load_token()
+def load_credential() -> str:
+    value = os.environ.pop("API_CREDENTIAL", "").strip()
+    if not re.fullmatch(r"[0-9A-Za-z._-]{8,4096}", value):
+        log("FATAL, API_CREDENTIAL is missing or malformed")
+        sys.exit(1)
+    return value
+
+
+def allowed(path: str) -> bool:
+    """One of the profile paths or below it; no dot segments that the API could resolve."""
+    plain = path.split("?", 1)[0]
+    if "%" in plain or "\\" in plain or ".." in plain.split("/"):
+        return False
+    return any(plain == p or plain.startswith(p + "/") for p in PROFILE.paths)
+
+
+PROFILE = load_profile()
+CREDENTIAL = load_credential()
 TLS = ssl.create_default_context()
 
 _usage_lock = threading.Lock()
@@ -147,9 +196,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def forward(self) -> None:
         path = self.path
-        if not path.startswith("/") or not any(
-            path == p or path.startswith((p + "/", p + "?")) for p in ALLOWED_PREFIXES
-        ):
+        if not allowed(path):
             self.deny(403, "path not allowed")
             return
         if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
@@ -162,17 +209,19 @@ class Handler(BaseHTTPRequestHandler):
         body = self.rfile.read(length) if length else None
 
         headers = {k: v for k, v in self.headers.items() if k.lower() not in REPLACED}
-        headers["Authorization"] = f"Bearer {TOKEN}"
-        betas = [
-            b.strip() for b in headers.pop("anthropic-beta", "").split(",") if b.strip()
-        ]
-        if OAUTH_BETA not in betas:
-            betas.append(OAUTH_BETA)
-        headers["anthropic-beta"] = ",".join(betas)
+        headers[PROFILE.header] = PROFILE.prefix + CREDENTIAL
+        if PROFILE.beta:
+            name = next(
+                (k for k in headers if k.lower() == "anthropic-beta"), "anthropic-beta"
+            )
+            betas = [b.strip() for b in headers.pop(name, "").split(",") if b.strip()]
+            if PROFILE.beta not in betas:
+                betas.append(PROFILE.beta)
+            headers["anthropic-beta"] = ",".join(betas)
         if body is not None:
             headers["Content-Length"] = str(len(body))
 
-        conn = http.client.HTTPSConnection(UPSTREAM_HOST, 443, timeout=600, context=TLS)
+        conn = http.client.HTTPSConnection(PROFILE.host, 443, timeout=600, context=TLS)
         started = False
         try:
             conn.request(self.command, path, body=body, headers=headers)
@@ -203,7 +252,7 @@ def main() -> None:
     port = int(os.environ.get("API_PROXY_PORT", "8080"))
     server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
     server.daemon_threads = True
-    log(f"listening on :{port}, upstream https://{UPSTREAM_HOST}")
+    log(f"listening on :{port}, upstream https://{PROFILE.host}")
     server.serve_forever()
 
 

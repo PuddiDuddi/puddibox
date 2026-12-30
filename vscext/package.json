@@ -1,8 +1,8 @@
 {
   "name": "puddibox",
   "displayName": "puddibox",
-  "description": "Claude Code sandbox sessions in a dock, subscription usage in the status bar",
-  "version": "0.4.4",
+  "description": "AI coding agents in isolated containers: sessions in a dock, subscription usage in the status bar",
+  "version": "0.13.0",
   "publisher": "local",
   "license": "MIT",
   "repository": {
@@ -30,13 +30,13 @@
     "commands": [
       {
         "command": "puddibox.start",
-        "title": "Start Claude in sandbox",
+        "title": "Start the agent in a sandbox",
         "category": "puddibox",
         "icon": "$(play)"
       },
       {
         "command": "puddibox.startBypass",
-        "title": "Start Claude in sandbox (bypass permissions)",
+        "title": "Start the agent in a sandbox (bypass permissions)",
         "category": "puddibox",
         "icon": "$(warning)"
       },
@@ -65,13 +65,13 @@
       },
       {
         "command": "puddibox.setToken",
-        "title": "Store setup-token",
+        "title": "Store the token or API key of the agent",
         "category": "puddibox",
         "icon": "$(key)"
       },
       {
         "command": "puddibox.removeToken",
-        "title": "Remove stored token",
+        "title": "Remove the stored token or API key",
         "category": "puddibox",
         "icon": "$(trash)"
       },
@@ -80,6 +80,12 @@
         "title": "Rebuild sandbox images",
         "category": "puddibox",
         "icon": "$(tools)"
+      },
+      {
+        "command": "puddibox.updateImages",
+        "title": "Update everything in the sandbox images",
+        "category": "puddibox",
+        "icon": "$(cloud-download)"
       },
       {
         "command": "puddibox.editAllowlist",
@@ -92,6 +98,18 @@
         "title": "Edit the agent image of this project",
         "category": "puddibox",
         "icon": "$(edit)"
+      },
+      {
+        "command": "puddibox.preview",
+        "title": "Open or close the web preview",
+        "category": "puddibox",
+        "icon": "$(globe)"
+      },
+      {
+        "command": "puddibox.setInternet",
+        "title": "Open or Close the Internet for the Running Session",
+        "category": "puddibox",
+        "icon": "$(globe)"
       },
       {
         "command": "puddibox.newImage",
@@ -115,6 +133,11 @@
         "title": "Show or hide the dock",
         "category": "puddibox",
         "icon": "$(layout-sidebar-right)"
+      },
+      {
+        "command": "puddibox.images",
+        "title": "Setup: overview, images, Windows tools, network and settings",
+        "category": "puddibox"
       }
     ],
     "configuration": {
@@ -157,9 +180,9 @@
         },
         "puddibox.usage.autoReadLogin": {
           "type": "boolean",
-          "default": false,
+          "default": true,
           "scope": "application",
-          "description": "On: when no token-mode session supplies usage, read it in the background every 5 minutes with the Windows Claude Code login (the full-scope token in ~/.claude/.credentials.json). Off: only on a click."
+          "description": "Read usage from the Windows Claude Code login every 5 minutes when no token-mode session supplies it. Off: only on a click."
         },
         "puddibox.dock.theme": {
           "type": "string",
@@ -168,7 +191,7 @@
             "vscode"
           ],
           "enumDescriptions": [
-            "Ink and vermilion colours of puddibox.",
+            "Neutral grey and blue colours of puddibox.",
             "Colours of the current VS Code theme."
           ],
           "default": "atrament",
@@ -222,13 +245,20 @@
     ]
   },
   "scripts": {
-    "compile": "tsc -p tsconfig.json",
+    "compile": "tsc -p tsconfig.json && node bundle.cjs",
     "watch": "tsc -watch -p tsconfig.json",
-    "package": "npx --yes @vscode/vsce package"
+    "package": "npx --yes @vscode/vsce package",
+    "test": "npm run compile && node --test tests/*.test.cjs",
+    "vscode:prepublish": "npm run compile"
   },
   "devDependencies": {
+    "@novnc/novnc": "^1.7.0",
     "@types/node": "^20.0.0",
     "@types/vscode": "^1.85.0",
-    "typescript": "^5.3.0"
+    "@types/yauzl": "^3.4.0",
+    "esbuild": "^0.28.2",
+    "prettier": "^3.10.3",
+    "typescript": "^5.3.0",
+    "yauzl": "^3.4.0"
   }
 }

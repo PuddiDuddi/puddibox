@@ -1,0 +1,33 @@
+{
+  "id": "codex",
+  "name": "Codex",
+  "vendor": "OpenAI",
+  "apiHost": "api.openai.com",
+  "paths": ["/v1/responses", "/v1/models"],
+  "credentialTarget": "puddibox:codex-api-key",
+  "credentialHelp": "Paste an API key from platform.openai.com.",
+  "credentials": [
+    {
+      "kind": "API key",
+      "pattern": "^sk-(?!ant-)[0-9A-Za-z_-]{20,}$",
+      "header": "Authorization",
+      "prefix": "Bearer ",
+      "beta": "",
+      "env": "PUDDIBOX_API_KEY",
+      "placeholder": "puddibox-placeholder"
+    }
+  ],
+  "baseUrl": { "env": "PUDDIBOX_API_URL", "suffix": "/v1" },
+  "versionUrl": "https://registry.npmjs.org/@openai/codex/latest",
+  "command": "codex",
+  "normal": [],
+  "bypass": ["--dangerously-bypass-approvals-and-sandbox"],
+  "resume": ["resume"],
+  "continue": ["resume", "--last"],
+  "instructionsFlag": "",
+  "subcommands": ["agents", "exec", "e", "review", "login", "logout", "mcp", "plugin", "app-server", "remote-control", "completion", "update", "doctor", "sandbox", "debug", "queue", "archive", "delete", "unarchive", "fork", "features", "help"],
+  "configDir": "/home/claude/.codex",
+  "projectDir": ".codex",
+  "asks": false,
+  "usage": false
+}

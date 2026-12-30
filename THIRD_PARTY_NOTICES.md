@@ -38,10 +38,17 @@ SOFTWARE.
 
 The images download these at build time. They are not part of this repository and keep their
 own licenses: Debian, Alpine Linux, Squid, uv, Python (python-build-standalone, and the Alpine
-`python3` package in `api-proxy`), Claude Code.
+`python3` package in `api-proxy`), Claude Code, Codex, TigerVNC, openbox, and the tools of the extra images.
+
+## Included in the VS Code extension
+
+The `.vsix` package and `vscext/media` contain code of these projects. Their license texts are in `vscext/media`.
+
+- noVNC (MPL-2.0, with parts under BSD licenses): `noVNC-*.txt`. It includes pako: `noVNC-vendor-pako-LICENSE.txt`.
+- yauzl (MIT): `yauzl-LICENSE.txt`
+- pend (MIT): `pend-LICENSE.txt`
 
 ## Build tools of the VS Code extension
 
-`npm install` in `vscext` downloads TypeScript (Apache-2.0), `@types/node` and `@types/vscode` (MIT),
-and `npx` downloads `@vscode/vsce` (MIT) to build the package. They are not part of this repository
-and are not included in the `.vsix` package.
+`npm install` in `vscext` downloads TypeScript, esbuild, Prettier and type definitions, and `npx` downloads
+`@vscode/vsce` to build the package. They are not part of this repository and are not included in the `.vsix` package.

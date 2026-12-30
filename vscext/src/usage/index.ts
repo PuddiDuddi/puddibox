@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import { readSettings } from '../home';
 import { SessionWatcher, UsageSnapshot } from '../types';
 import { FRESH_MS, renderItems } from './display';
 import { LoginError, fetchLoginUsage } from './login';
@@ -42,11 +43,17 @@ export function registerUsage(ctx: vscode.ExtensionContext, watcher: SessionWatc
   let pending: 'auto' | 'manual' | undefined;
 
   const cfg = (): vscode.WorkspaceConfiguration => vscode.workspace.getConfiguration('puddibox.usage');
+  /** Only a Claude subscription reports usage. */
+  const wanted = (): boolean => {
+    let agent: unknown;
+    try { agent = readSettings().provider; } catch { /* the launcher reports a broken file */ }
+    return cfg().get<boolean>('enabled', true) && (agent === undefined || agent === 'claude');
+  };
   const tokenSessionRunning = (): boolean => watcher.sessions.some((s) => s.running && s.auth === 'token' && s.apiContainer);
 
   function render(): void {
     try {
-      if (!cfg().get<boolean>('enabled', true)) {
+      if (!wanted()) {
         items.forEach((i) => i.hide());
         return;
       }
@@ -68,7 +75,7 @@ export function registerUsage(ctx: vscode.ExtensionContext, watcher: SessionWatc
   }
 
   async function refresh(manual: boolean): Promise<void> {
-    if (!cfg().get<boolean>('enabled', true)) return;
+    if (!wanted()) return;
     if (busy) {
       if (manual || !pending) pending = manual ? 'manual' : 'auto';
       return;
@@ -81,7 +88,7 @@ export function registerUsage(ctx: vscode.ExtensionContext, watcher: SessionWatc
       const liveC = !!last && last.source === 'api-proxy' && Date.now() - last.observedAt < FRESH_MS && tokenSessionRunning();
       // Fallback to the Windows login, only without live api-proxy data: on a click, or
       // automatically every LOGIN_EVERY_MS when the setting allows it.
-      const auto = cfg().get<boolean>('autoReadLogin', false) && Date.now() - lastLoginTry >= LOGIN_EVERY_MS;
+      const auto = cfg().get<boolean>('autoReadLogin', true) && Date.now() - lastLoginTry >= LOGIN_EVERY_MS;
       if ((manual || auto) && !liveC && Date.now() >= retryAfterAt) {
         lastLoginTry = Date.now();
         const r = await fetchLoginUsage();

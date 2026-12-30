@@ -1,2 +1,5 @@
 # Launcher state (review files) when the kit runs from this folder
 state/
+
+.ruff_cache/
+__pycache__/

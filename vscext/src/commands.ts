@@ -1,12 +1,17 @@
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { STANDARD_IMAGE, editAgentImage, getAgentImage, imageOfFile, imageRef, newAgentImage, setAgentImage } from './agentImage';
-import { getExtraDomains, openAllowlist, registerAllowlist } from './allowlist';
-import { refreshDock } from './dock/view';
-import { getWsbMode } from './wsbMode';
+import { STANDARD_IMAGE, editAgentImage, getAgentImage, imageOfFile, imageRef } from './agentImage';
+import { getExtraDomains, registerAllowlist } from './allowlist';
+import { isDockVisible, refreshDock } from './dock/view';
+import { access,getWsbMode } from './wsbMode';
+import { isInternetOpen, setInternet } from './internet';
+import { sessionName } from './names';
+import { agentName, chosenProvider } from './provider';
+import { grantDomains } from './useImage';
 import { applyLive } from './liveAllowlist';
+import { closePreview, openPreview, previewPort, registerPreview } from './preview';
 import { currentProjectPath, getProjectStatus, launcherPath } from './launcher';
-import { buildScriptPath, runLauncher, runScriptInTerminal } from './terminal';
+import { runLauncher } from './terminal';
 import { SessionInfo, SessionWatcher } from './types';
 import { runWslc } from './wslc';
 
@@ -45,7 +50,7 @@ async function confirmLauncherSafe(watcher: SessionWatcher, project: string): Pr
   return pick === 'Start anyway';
 }
 
-type Kind = 'claude' | 'bypass' | 'shell';
+type Kind = 'normal' | 'bypass' | 'shell';
 
 async function start(ctx: vscode.ExtensionContext, watcher: SessionWatcher, kind: Kind): Promise<void> {
   const project = currentProjectPath();
@@ -56,7 +61,7 @@ async function start(ctx: vscode.ExtensionContext, watcher: SessionWatcher, kind
   const name = folderName(project);
   if (kind === 'bypass') {
     const pick = await vscode.window.showWarningMessage(
-      'Start in bypass permissions mode? Claude runs every command without asking.',
+      'Start in bypass permissions mode? The agent runs every command without asking.',
       { modal: true },
       'Start in bypass'
     );
@@ -77,16 +82,30 @@ async function start(ctx: vscode.ExtensionContext, watcher: SessionWatcher, kind
   const args = ['-Path', project];
   if (kind === 'bypass') args.push('-Bypass');
   if (kind === 'shell') args.push('-Shell');
-  const st = await getProjectStatus(project);
+  let st = await getProjectStatus(project);
+  // The key may have been stored in a terminal since the last read.
+  if (st?.providers && kind !== 'shell' && !st.tokenStored) st = await getProjectStatus(project, true);
+  if (st?.providers && kind !== 'shell' && !st.tokenStored) {
+    const p = chosenProvider(st);
+    const pick = await vscode.window.showInformationMessage(`${p?.name ?? 'The agent'} needs a token or an API key first. It is kept in Windows Credential Manager, and the sandbox never gets it.`, 'Store it');
+    if (pick) await vscode.commands.executeCommand('puddibox.setToken');
+    return;
+  }
+  if (st) grantDomains(ctx, project, st.id, getAgentImage(ctx, project));
   const extra = st ? getExtraDomains(ctx, project, st.id) : [];
   if (!st) void vscode.window.showWarningMessage('puddibox: the launcher status failed, so this session starts without the extra domains of the project.');
   if (extra.length) args.push('-AllowDomain', extra.join(','));
   const wsb = getWsbMode(ctx, project);
-  if (wsb !== 'None') args.push('-WindowsSandbox', wsb);
+  if(st?.features?.includes('windowsSandboxAsk')){
+ const policy=access(ctx,project)
+ if(policy!=='Off'&&st.windowsSandbox?.wsbAvailable)args.push('-WindowsSandbox',wsb==='Gui'?'Gui':'Headless',...(policy==='Ask'?['-WindowsSandboxAsk']:[]))
+ }else if(wsb!=='None' && access(ctx,project)==='Always')args.push('-WindowsSandbox',wsb);
   const image = getAgentImage(ctx, project);
   if (image !== STANDARD_IMAGE) args.push('-Image', imageRef(image));
-  const title = kind === 'bypass' ? `Claude (bypass): ${name}` : kind === 'shell' ? `Sandbox shell: ${name}` : `Claude: ${name}`;
-  await runLauncher(args, title);
+  const shown = st ? sessionName(ctx, st.id, name) : name;
+  const agent = st ? agentName(st, st.provider ?? 'claude') : 'Agent';
+  const title = kind === 'bypass' ? `${agent} (bypass): ${shown}` : kind === 'shell' ? `Sandbox shell: ${shown}` : `${agent}: ${shown}`;
+  await runLauncher(args, title, kind === 'shell' ? undefined : project);
 }
 
 function isSessionInfo(o: unknown): o is SessionInfo {
@@ -100,7 +119,7 @@ async function stopSession(watcher: SessionWatcher, s: SessionInfo): Promise<voi
     `Stop the sandbox "${label}" (${s.mode})?`,
     {
       modal: true,
-      detail: 'Stop: Claude gets SIGTERM and 10 s to exit, then SIGKILL.\n'
+      detail: 'Stop: the agent gets SIGTERM and 10 s to exit, then SIGKILL.\n'
         + 'Kill now: SIGKILL at once, for a session that hangs.\n\n'
         + 'In both cases the launcher window removes the proxies and shows the review of changed files. '
         + 'Do not close that window before it finishes, or the review stays pending until the next start.',
@@ -157,29 +176,30 @@ async function showSessions(watcher: SessionWatcher): Promise<void> {
   else if (act === 'Copy container name') await vscode.env.clipboard.writeText(chosen.session.agentContainer);
 }
 
-async function editAllowlist(ctx: vscode.ExtensionContext): Promise<void> {
-  const project = currentProjectPath();
-  if (!project) {
-    void vscode.window.showErrorMessage('puddibox: open a local folder first.');
-    return;
-  }
-  const st = await getProjectStatus(project);
-  if (st) await openAllowlist(ctx, project, st.id);
-  else void vscode.window.showErrorMessage('puddibox: could not read project status.');
-}
-
-/** After the allowlist file is saved: give the list to the running session of that project. */
-async function allowlistSaved(ctx: vscode.ExtensionContext, watcher: SessionWatcher, id: string): Promise<void> {
+/** After the allowlist is saved: give it to the running session of that project. */
+async function allowlistSaved(ctx: vscode.ExtensionContext, watcher: SessionWatcher, id: string): Promise<{ ok: boolean; text: string }> {
   refreshDock();
   await watcher.refresh();
   const s = watcher.sessions.find((x) => x.running && x.id.toLowerCase() === id.toLowerCase());
-  if (!s) {
-    void vscode.window.setStatusBarMessage('puddibox: allowlist saved, applies from the next session', 5000);
+  if (!s) return { ok: true, text: 'Saved. Applies from the next session.' };
+  const error = await applyLive(s, getExtraDomains(ctx, '', s.id));
+  return error
+    ? { ok: false, text: `Saved, but the running session keeps its old allowlist: ${error}` }
+    : { ok: true, text: 'Saved and applied to the running session.' };
+}
+
+/** Opens or closes the internet for the running session of this project. Without a value it toggles. */
+async function switchInternet(ctx: vscode.ExtensionContext, watcher: SessionWatcher, value?: boolean, project = currentProjectPath()): Promise<void> {
+  const s = project ? await runningSessionFor(watcher, project) : undefined;
+  if (!project || !s) {
+    void vscode.window.showInformationMessage('puddibox: no running sandbox for this project.');
     return;
   }
-  const error = await applyLive(s, getExtraDomains(ctx, '', s.id));
-  if (error) void vscode.window.showErrorMessage(`puddibox: the running session keeps its old allowlist: ${error}`);
-  else void vscode.window.showInformationMessage('puddibox: allowlist applied to the running session.');
+  const open = value ?? !(await isInternetOpen(s));
+  const error = await vscode.window.withProgress(
+    { location: vscode.ProgressLocation.Window, title: open ? 'puddibox: opening the internet' : 'puddibox: closing the internet' },
+    () => setInternet(s, open, getExtraDomains(ctx, project, s.id)));
+  if (error) void vscode.window.showErrorMessage(`puddibox: internet: ${error}`);
 }
 
 /** After an image Dockerfile is saved: offer the rebuild, which is what makes the edit count. */
@@ -187,13 +207,13 @@ async function offerRebuild(file: string): Promise<void> {
   const name = imageOfFile(file);
   if (!name) return;
   refreshDock();
-  const pick = await vscode.window.showInformationMessage(`Image "${name}" changed. Rebuild it to use the change in the next session.`, 'Rebuild');
-  if (pick === 'Rebuild') await runScriptInTerminal(buildScriptPath(), ['-Images', name], `puddibox: rebuild ${name}`);
+  const pick = await vscode.window.showInformationMessage(`Image "${name}" changed. Rebuild it to use the change in the next session.`, 'Open image');
+  if(pick==='Open image') await vscode.commands.executeCommand('puddibox.images',{name});
 }
 
 export function registerCommands(ctx: vscode.ExtensionContext, watcher: SessionWatcher): void {
   const reg = (id: string, fn: (...a: unknown[]) => unknown) => ctx.subscriptions.push(vscode.commands.registerCommand(id, fn));
-  reg('puddibox.start', () => start(ctx, watcher, 'claude'));
+  reg('puddibox.start', () => start(ctx, watcher, 'normal'));
   reg('puddibox.startBypass', () => start(ctx, watcher, 'bypass'));
   reg('puddibox.shell', () => start(ctx, watcher, 'shell'));
   reg('puddibox.stop', (arg) => stop(watcher, arg));
@@ -204,44 +224,52 @@ export function registerCommands(ctx: vscode.ExtensionContext, watcher: SessionW
     if (p) await getProjectStatus(p, true);
     refreshDock(true); // lists the images again too
   });
-  reg('puddibox.setToken', () => runLauncher(['-SetToken'], 'puddibox: store token'));
+  reg('puddibox.setToken', () => runLauncher(['-SetToken'], 'puddibox: store key'));
   reg('puddibox.removeToken', async () => {
     const pick = await vscode.window.showWarningMessage(
-      'Remove the stored setup-token? Projects fall back to /login.',
+      'Remove the stored key of the chosen agent? No session can start without one.',
       { modal: true },
       'Remove'
     );
     if (pick === 'Remove') await runLauncher(['-RemoveToken'], 'puddibox: remove token');
   });
-  reg('puddibox.rebuildImages', async () => {
-    // Extra images that exist are always rebuilt; the one chosen here may not be built yet.
-    const project = currentProjectPath();
-    const image = project ? getAgentImage(ctx, project) : STANDARD_IMAGE;
-    const extra = image !== STANDARD_IMAGE;
-    const pick = await vscode.window.showWarningMessage(
-      'Rebuild the sandbox images? This can take several minutes.',
-      { modal: true, detail: extra ? `Includes ${imageRef(image)}, the image chosen for this project.` : undefined },
-      'Rebuild'
-    );
-    if (pick === 'Rebuild') await runScriptInTerminal(buildScriptPath(), extra ? ['-Images', image] : [], 'puddibox: rebuild images');
-  });
-  reg('puddibox.editAllowlist', () => editAllowlist(ctx));
+  reg('puddibox.rebuildImages',async()=>{await vscode.commands.executeCommand('puddibox.images')});
+  reg('puddibox.updateImages', () => vscode.commands.executeCommand('puddibox.images', 'updateImages'));
+  reg('puddibox.editAllowlist', () => vscode.commands.executeCommand('puddibox.images', 'network'));
   reg('puddibox.editImage', async () => {
     const project = currentProjectPath();
     const image = project ? getAgentImage(ctx, project) : STANDARD_IMAGE;
     if (image !== STANDARD_IMAGE) await editAgentImage(image);
     else await vscode.commands.executeCommand('puddibox.newImage');
   });
-  reg('puddibox.newImage', async () => {
+  reg('puddibox.preview', async () => {
     const project = currentProjectPath();
-    const name = await newAgentImage();
-    if (name && project) await setAgentImage(ctx, project, name);
-    refreshDock();
+    const s = project ? await runningSessionFor(watcher, project) : undefined;
+    if (!s) void vscode.window.showInformationMessage('puddibox: no running sandbox for this project.');
+    else if (previewPort(s.id)) await closePreview();
+    else await openPreview(s, watcher);
   });
+  registerPreview(ctx, watcher, async () => {
+    const project = currentProjectPath();
+    return project && isDockVisible() ? runningSessionFor(watcher, project) : undefined;
+  }, () => refreshDock());
+  reg('puddibox.newImage',async()=>{await vscode.commands.executeCommand('puddibox.images','createImage')});
   // One at a time, so that the last save wins.
   let saves: Promise<void> = Promise.resolve();
-  registerAllowlist(ctx, (id) => {
-    saves = saves.then(() => allowlistSaved(ctx, watcher, id)).catch((e) => { void vscode.window.showErrorMessage(`puddibox: ${String(e)}`); });
+  const inTurn = (fn: () => Promise<void>): Promise<void> => {
+    saves = saves.then(fn).catch((e) => { void vscode.window.showErrorMessage(`puddibox: ${String(e)}`); });
+    return saves;
+  };
+  reg('puddibox.setInternet', (v, project) => inTurn(() => switchInternet(ctx, watcher, typeof v === 'boolean' ? v : undefined, typeof project === 'string' ? project : undefined).finally(() => refreshDock())));
+  // Internal, for the Network page: applies the saved list and returns the message for the user.
+  reg('puddibox.applyAllowlist', async (id) => {
+    let result: { ok: boolean; text: string } | undefined;
+    if (typeof id === 'string') await inTurn(async () => { result = await allowlistSaved(ctx, watcher, id); });
+    return result;
   });
+  registerAllowlist(ctx, (id) => { void inTurn(async () => {
+    const r = await allowlistSaved(ctx, watcher, id);
+    void (r.ok ? vscode.window.showInformationMessage : vscode.window.showErrorMessage)(`puddibox: ${r.text}`);
+  }); });
   ctx.subscriptions.push(vscode.workspace.onDidSaveTextDocument((d) => { void offerRebuild(d.uri.fsPath); }));
 }

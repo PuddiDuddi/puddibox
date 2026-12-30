@@ -133,10 +133,10 @@ function Clear-WsbFolder([string]$Dir) {
 }
 
 # Builds the config object shared by the launcher and the broker.
-function New-WsbConfig([string]$Id, [string]$Project, [string]$StateRoot, [string]$Mode, [string]$ToolsDir) {
+function New-WsbConfig([string]$Id, [string]$Project, [string]$StateRoot, [string]$Mode, [string]$ToolsDir, [bool]$Ask = $false) {
     $own = Join-Path $StateRoot $Id
     return @{
-        Id = $Id; Project = $Project; Mode = $Mode
+        Id = $Id; Project = $Project; Mode = $Mode; Ask = $Ask
         StateRoot = $StateRoot
         WinqDir = Join-Path $own 'winq'
         ReqDir = Join-Path $own 'winq\req'
@@ -144,6 +144,9 @@ function New-WsbConfig([string]$Id, [string]$Project, [string]$StateRoot, [strin
         FilesDir = Join-Path $own 'winq\files'
         OutDir = Join-Path $own 'wsb-out'
         BrokerLog = Join-Path $own 'wsb-broker.log'
+        # Permission to use Windows. Both files are outside the folders that containers see.
+        AskFile = Join-Path $own 'wsb-ask.json'
+        AnswerFile = Join-Path $own 'wsb-answer.json'
         LockFile = Join-Path $StateRoot 'wsb.lock'
         ToolsDir = $(if ($ToolsDir -and (Test-Path -LiteralPath $ToolsDir -PathType Container)) { $ToolsDir } else { $null })
     }
@@ -152,6 +155,9 @@ function New-WsbConfig([string]$Id, [string]$Project, [string]$StateRoot, [strin
 # Creates the per-project folders (empty) before the agent container starts.
 function Initialize-WsbFolders([hashtable]$Cfg) {
     foreach ($d in @($Cfg.ReqDir, $Cfg.ResDir, $Cfg.FilesDir, $Cfg.OutDir)) { Clear-WsbFolder $d }
+    # An answer counts for one session only.
+    Remove-WsbEntry $Cfg.AskFile
+    Remove-WsbEntry $Cfg.AnswerFile
 }
 
 # ---- Lock: one Windows Sandbox per machine ------------------------------------------------------
@@ -243,6 +249,37 @@ function New-WsbConfigXml([hashtable]$Cfg) {
         '<MappedFolders>' + ($folders -join '') + '</MappedFolders></Configuration>'
 }
 
+# Folders under C:\tools for PATH of each command: the tools that wintools.ps1 added, then the files
+# of the user (C:\tools itself, and each folder there with programs in it or in its "bin").
+function Get-WsbToolPath([hashtable]$Cfg) {
+    if (-not $Cfg.ToolsDir) { return '' }
+    $rel = @()
+    $known = @('_installers')
+    try {
+        foreach ($t in @(([IO.File]::ReadAllText((Join-Path $Cfg.StateRoot 'wintools.json')) | ConvertFrom-Json).tools | Sort-Object id)) {
+            $known += ($t.path -split '\\')[0]
+            if ($t.kind -eq 'portable') { foreach ($b in @($t.bin)) { $rel += ("$($t.path)\$b").TrimEnd('\') } }
+        }
+    } catch { }   # no tools from winget
+    $rel += ''
+    foreach ($d in @(Get-ChildItem -LiteralPath $Cfg.ToolsDir -Directory -ErrorAction SilentlyContinue | Sort-Object Name)) {
+        if ($known -contains $d.Name) { continue }
+        foreach ($sub in '', '\bin') {
+            if (Get-ChildItem -Path "$([Management.Automation.WildcardPattern]::Escape($d.FullName + $sub))\*" -File -Include *.exe, *.cmd, *.bat -ErrorAction SilentlyContinue | Select-Object -First 1) {
+                $rel += "$($d.Name)$sub"
+            }
+        }
+    }
+    $path = ''
+    foreach ($r in $rel) {
+        # It becomes part of a cmd.exe line, which has a limit of 8191 characters.
+        if ($r -notmatch '^[\p{L}\p{N} ._()+,@~\\-]*$' -or $r -match '\.\.') { continue }
+        $one = ";C:\tools\$r".TrimEnd('\')
+        if ($path.Length + $one.Length -le 1500) { $path += $one }
+    }
+    return $path
+}
+
 function Get-WsbRole([hashtable]$Cfg) {
     if ($Cfg.Mode -eq 'Gui') { return 'ExistingLogin' } else { return 'System' }
 }
@@ -309,7 +346,17 @@ function Start-WsbSandbox([hashtable]$Cfg, [hashtable]$Shared) {
     while ((Get-Date) -lt $deadline) {
         if ($Shared.Stop) { return 'stopped' }
         $e = Invoke-WsbExec $Cfg $Shared 'cmd.exe /d /c exit 0' $null 20
-        if ($e.Ok) { $Shared.Synced = $false; return $null }
+        if ($e.Ok) {
+            $Shared.Synced = $false
+            $Shared.ToolPath = Get-WsbToolPath $Cfg
+            # Smart App Control asks the internet about each installer. Without network an installer
+            # hangs for minutes. Off only in this throwaway machine; the host is not touched.
+            $sac = 'reg add HKLM\SYSTEM\CurrentControlSet\Control\CI\Policy /v VerifiedAndReputablePolicyState /t REG_DWORD /d 0 /f & echo.| CiTool.exe --refresh'
+            $a = @('exec', '--id', $id, '-r', 'System', '-c', "cmd.exe /d /s /c `"($sac) > nul 2>&1`"", '--raw')
+            $s = Invoke-WsbCli $a 30 $Shared
+            if ($s.ExitCode -ne 0) { Write-WsbBrokerLog $Cfg 'Smart App Control could not be switched off in the sandbox; installers can hang' }
+            return $null
+        }
         $last = $e.Error
         Start-Sleep -Milliseconds 1500
     }
@@ -378,6 +425,12 @@ function Test-WsbRequest($Req, [string]$FileId, [hashtable]$Out) {
     $sync = Prop $Req 'sync'
     if ($null -eq $sync) { $sync = $true }
     if ($sync -isnot [bool]) { return 'sync must be a boolean' }
+    $reason = Prop $Req 'reason'
+    if ($null -eq $reason) { $reason = '' }
+    if ($reason -isnot [string]) { return 'reason is not a string' }
+    if ($reason.Length -gt 200) { return 'reason longer than 200 characters' }
+    if ($reason -cmatch '[\x00-\x1F\x7F]') { return 'reason contains control characters' }
+    $Out.Reason = $reason
     $Out.Command = $cmd
     $Out.Cwd = ($cwd -replace '/', '\').Trim()
     $Out.TimeoutSec = [int]$t
@@ -396,6 +449,56 @@ function Read-WsbRequestFile([System.IO.FileSystemInfo]$Item) {
     try { $n = $fs.Read($buf, 0, $buf.Length) } finally { $fs.Dispose() }
     if ($n -gt $script:WsbMaxRequestBytes) { return @{ Error = "request larger than $($script:WsbMaxRequestBytes) bytes" } }
     return @{ Text = [Text.Encoding]::UTF8.GetString($buf, 0, $n) }
+}
+
+# ---- Permission (-WindowsSandboxAsk) --------------------------------------------------------------
+
+$script:WsbAskSeconds = 240
+
+# Reads and removes the answer of the user. Returns 'session', 'no' or $null. The extension writes
+# the file: {"schema":1,"id":"<request id, or * for any>","answer":"session|no"}.
+function Read-WsbAnswer([hashtable]$Cfg, [string]$Id) {
+    if (-not (Test-Path -LiteralPath $Cfg.AnswerFile -PathType Leaf)) { return $null }
+    $a = $null
+    # A half-written file does not parse; it is read again at the next poll.
+    try { $a = [IO.File]::ReadAllText($Cfg.AnswerFile) | ConvertFrom-Json } catch { return $null }
+    Remove-WsbEntry $Cfg.AnswerFile
+    if (-not $a -or $a.schema -ne 1 -or ($a.id -cne '*' -and $a.id -cne $Id)) { return $null }
+    if ($a.answer -ceq 'session' -or $a.answer -ceq 'no') { return [string]$a.answer }
+    return $null
+}
+
+# Returns $null when the agent may use Windows in this session, or the reason of the refusal.
+# The user is asked once per session: "no" also holds, until an answer with id "*" changes it.
+function Request-WsbPermission([hashtable]$Cfg, [hashtable]$Shared, [string]$Id, [hashtable]$Req) {
+    if (-not $Cfg.Ask) { return $null }
+    $answer = Read-WsbAnswer $Cfg $Id
+    if ($answer) { $Shared.Permission = $answer }
+    if (-not $Shared.Permission) {
+        $now = (Get-Date).ToUniversalTime()
+        $json = [ordered]@{
+            schema = 1; id = $Id; reason = $Req.Reason; command = $Req.Command
+            askedAt = $now.ToString('o'); expiresAt = $now.AddSeconds($script:WsbAskSeconds).ToString('o')
+        } | ConvertTo-Json -Compress
+        # Written aside and renamed, so the extension never reads half a file.
+        $tmp = "$($Cfg.AskFile).tmp"
+        [IO.File]::WriteAllText($tmp, $json, (New-Object Text.UTF8Encoding($false)))
+        Remove-WsbEntry $Cfg.AskFile
+        [IO.File]::Move($tmp, $Cfg.AskFile)
+        Write-WsbBrokerLog $Cfg "$Id waits for permission"
+        try {
+            $deadline = (Get-Date).AddSeconds($script:WsbAskSeconds)
+            while (-not $Shared.Stop -and (Get-Date) -lt $deadline) {
+                $answer = Read-WsbAnswer $Cfg $Id
+                if ($answer) { $Shared.Permission = $answer; break }
+                Start-Sleep -Milliseconds 300
+            }
+        } finally { Remove-WsbEntry $Cfg.AskFile }
+        Write-WsbBrokerLog $Cfg "$Id permission: $(if ($answer) { $answer } else { 'no answer' })"
+    }
+    if ($Shared.Permission -eq 'session') { return $null }
+    if ($Shared.Permission -eq 'no') { return 'the user did not allow Windows in this session. Do not ask again; continue without it and say what stays untested.' }
+    return 'the user did not answer the permission question. Continue without Windows and say what stays untested.'
 }
 
 function Invoke-WsbRequestItem([hashtable]$Cfg, [hashtable]$Shared, [System.IO.FileSystemInfo]$Item) {
@@ -422,6 +525,9 @@ function Invoke-WsbRequestItem([hashtable]$Cfg, [hashtable]$Shared, [System.IO.F
     $bad = Test-WsbRequest $req $id $v
     if ($bad) { & $fail $bad; return }
 
+    $refused = Request-WsbPermission $Cfg $Shared $id $v
+    if ($refused) { & $fail $refused; return }
+
     Write-WsbBrokerLog $Cfg "$id run: cwd=$($v.Cwd) timeout=$($v.TimeoutSec) sync=$($v.Sync) command=$($v.Command)"
     # Every runtime share costs a little; a fresh sandbox resets the count.
     if ($Shared.SandboxId -and [int]$Shared.ShareCount -ge 100) { Stop-WsbSandbox $Cfg $Shared }
@@ -445,7 +551,9 @@ function Invoke-WsbRequestItem([hashtable]$Cfg, [hashtable]$Shared, [System.IO.F
         $Shared.Synced = $true
     }
     # Parentheses make the redirection apply to the whole command line (a & b | c).
-    $cl = "cmd.exe /d /s /c `"($($v.Command)) > C:\out\$id.log 2>&1`""
+    # The tools come last in PATH, so they never replace a Windows command.
+    $set = if ($Shared.ToolPath) { "set `"PATH=%PATH%$($Shared.ToolPath)`"& " } else { '' }
+    $cl = "cmd.exe /d /s /c `"$set($($v.Command)) > C:\out\$id.log 2>&1`""
     $dir = if ($v.Cwd -eq '.') { 'C:\work' } else { "C:\work\$($v.Cwd)" }
     $e = Invoke-WsbExec $Cfg $Shared $cl $dir $v.TimeoutSec
     $finished = (Get-Date).ToUniversalTime().ToString('o')
@@ -485,7 +593,7 @@ function Invoke-WsbBroker([hashtable]$Cfg, [hashtable]$Shared) {
 # ---- Broker lifecycle (called by the launcher) ----------------------------------------------------
 
 function Start-WsbBroker([hashtable]$Cfg, [string]$LibPath) {
-    $shared = [hashtable]::Synchronized(@{ Stop = $false; SandboxId = $null; ExecPid = 0; Synced = $false; ShareCount = 0 })
+    $shared = [hashtable]::Synchronized(@{ Stop = $false; SandboxId = $null; ExecPid = 0; Synced = $false; ShareCount = 0; Permission = $null })
     $rs = [runspacefactory]::CreateRunspace()
     $rs.Open()
     $ps = [powershell]::Create()
@@ -527,7 +635,7 @@ function Invoke-WsbSelfTest([string]$StateRoot, [string]$Mode) {
     $cfg.WinqDir = Join-Path $root 'winq'; $cfg.ReqDir = Join-Path $root 'winq\req'; $cfg.ResDir = Join-Path $root 'winq\res'
     $cfg.FilesDir = Join-Path $root 'winq\files'; $cfg.OutDir = Join-Path $root 'wsb-out'; $cfg.BrokerLog = Join-Path $root 'wsb-broker.log'
     Initialize-WsbFolders $cfg
-    $shared = [hashtable]::Synchronized(@{ Stop = $false; SandboxId = $null; ExecPid = 0; Synced = $false; ShareCount = 0 })
+    $shared = [hashtable]::Synchronized(@{ Stop = $false; SandboxId = $null; ExecPid = 0; Synced = $false; ShareCount = 0; Permission = $null })
     $watch = [Diagnostics.Stopwatch]::StartNew()
     Write-Host "Windows Sandbox test ($Mode): starting..."
     try {

@@ -1,0 +1,42 @@
+{
+  "id": "claude",
+  "name": "Claude Code",
+  "vendor": "Anthropic",
+  "apiHost": "api.anthropic.com",
+  "paths": ["/v1/messages"],
+  "credentialTarget": "puddibox:claude-oauth-token",
+  "credentialHelp": "Paste a token from 'claude setup-token' (subscription) or an API key from platform.claude.com.",
+  "credentials": [
+    {
+      "kind": "subscription token",
+      "pattern": "^sk-ant-oat[0-9A-Za-z_-]+$",
+      "header": "Authorization",
+      "prefix": "Bearer ",
+      "beta": "oauth-2025-04-20",
+      "env": "CLAUDE_CODE_OAUTH_TOKEN",
+      "placeholder": "sk-ant-oat01-puddibox-placeholder"
+    },
+    {
+      "kind": "API key",
+      "pattern": "^sk-ant-api[0-9A-Za-z_-]+$",
+      "header": "x-api-key",
+      "prefix": "",
+      "beta": "",
+      "env": "ANTHROPIC_AUTH_TOKEN",
+      "placeholder": "puddibox-placeholder"
+    }
+  ],
+  "baseUrl": { "env": "ANTHROPIC_BASE_URL", "suffix": "" },
+  "versionUrl": "https://downloads.claude.ai/claude-code-releases/latest",
+  "command": "claude",
+  "normal": [],
+  "bypass": ["--dangerously-skip-permissions"],
+  "resume": ["--resume"],
+  "continue": ["--continue"],
+  "instructionsFlag": "--append-system-prompt",
+  "subcommands": ["accept-program", "agents", "attach", "auth", "auto-mode", "doctor", "gateway", "import", "install", "logs", "mcp", "plugin", "plugins", "purge", "respawn", "rm", "setup-token", "stop", "kill", "ultrareview", "update", "upgrade"],
+  "configDir": "/home/claude/.claude",
+  "projectDir": ".claude",
+  "asks": true,
+  "usage": true
+}

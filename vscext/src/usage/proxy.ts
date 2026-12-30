@@ -53,7 +53,7 @@ export function lastUsageLine(output: string): UsageSnapshot | undefined {
 export type ProxyState = 'no-session' | 'no-line' | 'ok';
 
 export async function readProxyUsage(sessions: readonly SessionInfo[]): Promise<{ state: ProxyState; snapshot?: UsageSnapshot }> {
-  const targets = sessions.filter((s) => s.running && s.auth === 'token' && s.apiContainer);
+  const targets = sessions.filter((s) => s.running && s.provider === 'claude' && s.auth === 'token' && s.apiContainer);
   if (!targets.length) return { state: 'no-session' };
   const snapshot = await newestUsage(targets);
   return snapshot ? { state: 'ok', snapshot } : { state: 'no-line' };

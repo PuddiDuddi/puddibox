@@ -1,0 +1,159 @@
+#!/bin/bash
+# Installing Debian packages in a running sandbox. Two names, one script:
+#
+#   ask-install [--reason <text>] <package>...   (agent) asks the user, waits, returns the result
+#
+#   tools-ctl status                 (user claude) the open question as one JSON line
+#   tools-ctl state <id> <state>     (root) started | installed | done | refused | failed
+#   tools-ctl install <package>...   (root) installs the packages; needs http_proxy
+#   tools-ctl shell                  (root) terminal for the user; needs http_proxy
+#   tools-ctl close-shell            (root) ends that terminal after its window was closed
+#
+# The root commands are called by the launcher and the extension through "wslc exec -u 0".
+# They never read a file that the agent can write: the package
+# names come as arguments, from what the user saw.
+#
+# The image puts a folder of the agent first in PATH. Root must not look there.
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+unset BASH_ENV ENV LD_PRELOAD LD_LIBRARY_PATH PYTHONPATH
+set -uo pipefail
+umask 022
+
+ASK_DIR=/run/puddibox-ask       # owned by claude: the question
+STATE_DIR=/run/puddibox-tools   # owned by root: the answer
+ASK=$ASK_DIR/request.json
+ASK_SECONDS=240
+WORK_SECONDS=3600
+# "name-" means "remove" to apt, so a name must not end with a minus.
+PKG_RE='^[a-z0-9]([a-z0-9+.-]{0,98}[a-z0-9+.])?$'
+ID_RE='^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+
+me=$(basename "$0")
+die() { echo "$me: $1" >&2; exit "${2:-1}"; }
+need_root() { [ "$(id -u)" = 0 ] || die "only the user can do this, from VS Code or the launcher" 5; }
+
+check_packages() {
+  [ $# -ge 1 ] && [ $# -le 20 ] || die "give 1 to 20 package names" 2
+  local p
+  for p in "$@"; do [[ "$p" =~ $PKG_RE ]] || die "not a Debian package name: ${p:0:100}" 2; done
+}
+
+cmd_ask() {
+  [ "$(id -u)" != 0 ] || die "run this as user claude"
+  local reason="" id state="" deadline now
+  if [ "${1:-}" = --reason ]; then
+    [ $# -ge 2 ] || die "--reason needs a text" 2
+    reason=$(printf '%s' "$2" | tr '\000-\037\177' ' '); shift 2
+  fi
+  [ $# -gt 0 ] || { echo "Usage: ask-install [--reason <short why>] <debian package>..." >&2; exit 2; }
+  check_packages "$@"
+  [ "${#reason}" -le 200 ] || die "--reason is longer than 200 characters" 2
+  exec 9>"$ASK_DIR/lock"
+  flock -n 9 || die "another question is open; wait for its answer"
+  id=$(cat /proc/sys/kernel/random/uuid)
+  now=$(date +%s); deadline=$((now + ASK_SECONDS))
+  trap 'rm -f "$ASK"' EXIT
+  trap 'exit 130' INT TERM
+  jq -cn --arg id "$id" --arg reason "$reason" --argjson from "$now" --argjson to "$deadline" \
+    '{id: $id, packages: $ARGS.positional, reason: $reason, askedAt: ($from | todate), expiresAt: ($to | todate)}' \
+    --args -- "$@" > "$ASK.tmp" && mv -f "$ASK.tmp" "$ASK" || die "cannot write the question"
+  echo "Waiting for the user to answer in VS Code..." >&2
+  while :; do
+    state=$(cat "$STATE_DIR/$id" 2>/dev/null)
+    case "$state" in
+      installed) echo "Installed: $*"; exit 0 ;;
+      done)      echo "The user finished in the terminal. Check that what you need is there."; exit 0 ;;
+      refused)   die "the user said no. Do not ask again; continue without it." 125 ;;
+      failed)    die "the installation failed. Check the package names (Debian $(. /etc/os-release; echo "${VERSION_CODENAME:-}"))." 1 ;;
+      started)   deadline=$((now + WORK_SECONDS)) ;;
+    esac
+    [ "$(date +%s)" -lt "$deadline" ] || die "no answer from the user. Continue without it and say what is missing." 125
+    sleep 0.5
+  done
+}
+
+cmd_status() {
+  local q=null
+  if [ -f "$ASK" ] && [ ! -L "$ASK" ]; then
+    # Written by the agent: only the known fields, checked, leave this function.
+    q=$(head -c 8192 "$ASK" | jq -c --arg id "$ID_RE" --arg pkg "$PKG_RE" '
+      select((.id | type) == "string" and (.id | test($id)))
+      | select((.packages | type) == "array" and (.packages | length) >= 1 and (.packages | length) <= 20)
+      | select(all(.packages[]; type == "string" and test($pkg)))
+      | {id, packages, reason: (.reason | tostring | .[0:200]), askedAt: (.askedAt | fromdate | todate), expiresAt: (.expiresAt | fromdate | todate)}
+      ' 2>/dev/null | head -1)
+    if [ -n "$q" ]; then
+      local id state=waiting
+      id=$(jq -r .id <<<"$q")
+      [ -f "$STATE_DIR/$id" ] && state=$(cat "$STATE_DIR/$id")
+      q=$(jq -c --arg s "$state" '. + {state: $s}' <<<"$q")
+    fi
+  fi
+  echo "{\"schema\":1,\"request\":${q:-null}}"
+}
+
+cmd_state() {
+  need_root
+  [[ "${1:-}" =~ $ID_RE ]] || die "bad id" 2
+  case "${2:-}" in started|installed|done|refused|failed) ;; *) die "bad state" 2 ;; esac
+  printf '%s' "$2" > "$STATE_DIR/$1.tmp" && mv -f "$STATE_DIR/$1.tmp" "$STATE_DIR/$1"
+}
+
+apt_settings() {
+  export HOME=/root DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8
+  export https_proxy="${http_proxy:-}" HTTP_PROXY="${http_proxy:-}" HTTPS_PROXY="${http_proxy:-}"
+  # Not in /etc/apt, so nothing of this stays behind.
+  APT=(-y -o DPkg::Lock::Timeout=60 -o Acquire::Retries=2 -o APT::Install-Recommends=false)
+}
+
+cmd_install() {
+  need_root
+  check_packages "$@"
+  cd /
+  apt_settings
+  apt-get "${APT[@]}" update || die "cannot read the package lists"
+  local p
+  for p in "$@"; do
+    [ -n "$(apt-cache show --no-all-versions "$p" 2>/dev/null | head -1)" ] || die "Debian has no package '$p'" 3
+  done
+  apt-get "${APT[@]}" --no-remove install "$@" || die "apt-get failed"
+}
+
+cmd_shell() {
+  need_root
+  cd /root
+  apt_settings
+  unset DEBIAN_FRONTEND
+  apt-get "${APT[@]}" -qq update || echo "The package lists could not be read." >&2
+  cat <<'T'
+
+  Terminal of the running sandbox, as root, with internet.
+  Install something:  apt install <package>        Finish:  exit
+  What you install stays until this session ends.
+  Do not run anything from /workspace here (npm install, make, scripts): it is code of the agent.
+
+T
+  echo $$ > "$STATE_DIR/shell.pid"   # exec keeps the number
+  PS1='sandbox root \w# ' exec bash --noprofile --norc -i
+}
+
+cmd_close_shell() {
+  need_root
+  local pid
+  pid=$(cat "$STATE_DIR/shell.pid" 2>/dev/null) || return 0
+  rm -f "$STATE_DIR/shell.pid"
+  # The number can belong to another process by now.
+  [ "$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null)" = 'bash --noprofile --norc -i ' ] && kill -HUP "$pid"
+  return 0
+}
+
+if [ "$me" = ask-install ]; then cmd_ask "$@"; exit; fi
+sub="${1:-}"; [ $# -gt 0 ] && shift
+case "$sub" in
+  status)  cmd_status ;;
+  state)   cmd_state "$@" ;;
+  install) cmd_install "$@" ;;
+  shell)   cmd_shell ;;
+  close-shell) cmd_close_shell ;;
+  *) echo "Usage: tools-ctl status | state <id> <state> | install <package>... | shell | close-shell" >&2; exit 2 ;;
+esac

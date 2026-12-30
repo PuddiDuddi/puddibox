@@ -3,14 +3,12 @@
 #
 # Env:
 #   HTTPS_PROXY                 required
-#   EGRESS_ALLOWED_TEST_HOST    allowlisted host that must work via the proxy (api.anthropic.com)
 #   EGRESS_BLOCKED_TEST_HOST    non-allowlisted host that must fail (example.com)
-#   ANTHROPIC_BASE_URL          set = token mode: the Claude API must be reachable only through
-#                               this API proxy, and api.anthropic.com must be blocked
+#   API_PROXY_URL               the API proxy of this session, empty for a shell without a key
+#   API_HOSTS                   APIs of all known agents; every one must be blocked
 set -uo pipefail
 
 : "${HTTPS_PROXY:?HTTPS_PROXY not set}"
-ALLOWED="${EGRESS_ALLOWED_TEST_HOST:-api.anthropic.com}"
 BLOCKED="${EGRESS_BLOCKED_TEST_HOST:-example.com}"
 fail() { echo "egress: FAIL, $1" >&2; exit 1; }
 
@@ -60,17 +58,19 @@ curl -s --max-time 10 -o /dev/null "https://$BLOCKED" \
 curl -sk --max-time 10 -o /dev/null "https://1.1.1.1" \
   && fail "the proxy allowed CONNECT to a bare IP address"
 
-# 5. The proxy allows the Claude API (any HTTP response means the TLS tunnel works).
-curl -s --max-time 15 -o /dev/null "https://$ALLOWED" \
-  || fail "$ALLOWED is not reachable through the proxy"
+# 5. The proxy answers. Without this a dead proxy would look like a closed one. Any HTTP response
+#    counts, so no outside site has to be up.
+curl -s --noproxy '*' --max-time 10 -o /dev/null "$HTTPS_PROXY/" || fail "the proxy $HTTPS_PROXY does not answer"
 
-# 6. Token mode: the API proxy answers, and api.anthropic.com is closed. Through an open
-#    api.anthropic.com, a request with an attacker's API key carries data to the attacker.
-if [ -n "${ANTHROPIC_BASE_URL:-}" ]; then
-  curl -s --noproxy '*' --max-time 10 -o /dev/null "$ANTHROPIC_BASE_URL/" \
-    || fail "the API proxy $ANTHROPIC_BASE_URL does not answer"
-  curl -s --max-time 10 -o /dev/null "https://api.anthropic.com" \
-    && fail "api.anthropic.com is reachable through the egress proxy in token mode"
+# 6. The API is reachable only through the API proxy. Through an open API host, a request with an
+#    attacker's key carries data to the attacker.
+if [ -n "${API_PROXY_URL:-}" ]; then
+  curl -s --noproxy '*' --max-time 10 -o /dev/null "$API_PROXY_URL/" \
+    || fail "the API proxy $API_PROXY_URL does not answer"
 fi
+[ -n "${API_HOSTS:-}" ] || fail "API_HOSTS is not set"
+for h in $API_HOSTS; do
+  curl -s --max-time 10 -o /dev/null "https://$h" && fail "$h is reachable through the egress proxy"
+done
 
 echo "egress: proxy-only egress verified"

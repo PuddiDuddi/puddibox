@@ -1,0 +1,190 @@
+#!/bin/bash
+# Virtual display and test frames of the sandbox. Three names, one script:
+#
+#   gui-run <command> [args]        run a GUI program on the virtual display (starts it if needed)
+#   gui-shot [label]                save a screenshot of the display as a frame
+#   gui-shot --file <png> [label]   save an existing PNG (from a test tool, for example) as a frame
+#
+# The VS Code extension calls "gui-ctl" through "wslc exec":
+#   gui-ctl status         one JSON line: display support, state and the list of frames
+#   gui-ctl frame <name>   the PNG on stdout
+#   gui-ctl view           the display as a raw RFB (VNC) stream on stdin/stdout; needs "exec -i"
+#   gui-ctl open <port>    show http://localhost:<port> in a browser on the display
+#
+# The display has no TCP port, only a Unix socket. Everything runs as user claude.
+set -uo pipefail
+# An untrusted PATH or umask must not decide what runs here. The program of gui-run gets the
+# caller's values back (a virtual environment, for example). Exported: the script restarts itself below.
+export GUI_CALLER_PATH="${GUI_CALLER_PATH-${PATH:-}}" GUI_CALLER_UMASK="${GUI_CALLER_UMASK-$(umask)}"
+export PATH=/usr/local/bin:/usr/bin:/bin:${PATH:-} HOME="${HOME:-/home/claude}"
+umask 077
+
+DIR=/run/puddibox-gui
+FRAMES=$DIR/frames
+SOCK=$DIR/vnc.sock
+NUM=99
+KEEP=20
+MAX_BYTES=4194304
+NAME_RE='^[0-9]{13}-[a-z0-9-]{1,40}\.png$'
+
+me=$(basename "$0")
+die() { echo "$me: $1" >&2; exit "${2:-1}"; }
+
+[ "$(id -u)" != 0 ] || die "run this as user claude, not as root"
+# "wslc exec" does not inherit no_new_privs from the entrypoint; set it for all that starts here.
+if ! grep -q '^NoNewPrivs:[[:space:]]*1' /proc/self/status; then
+  exec setpriv --no-new-privs -- "$0" "$@"
+fi
+
+supported() { command -v Xvnc >/dev/null && command -v openbox >/dev/null; }
+running() { [ -S "$SOCK" ] && DISPLAY=:$NUM timeout 3 xdpyinfo >/dev/null 2>&1; }
+
+use_display() {
+  # xdotool types non-ASCII letters only in a UTF-8 locale.
+  export DISPLAY=:$NUM LC_ALL=C.UTF-8
+  unset WAYLAND_DISPLAY
+}
+
+start_display() {
+  supported || die "this image has no virtual display; the user has to rebuild it (puddibox dock, Rebuild)"
+  mkdir -p "$FRAMES"
+  (
+    flock -w 20 9 || die "another start of the display hangs"
+    running && exit 0
+    rm -f "$SOCK" "/tmp/.X$NUM-lock" "/tmp/.X11-unix/X$NUM"
+    # No clipboard in either direction, no TCP for X11 or VNC. setsid: it outlives this command.
+    setsid -f Xvnc ":$NUM" -geometry 1280x800 -depth 24 -nolisten tcp \
+      -rfbport -1 -rfbunixpath "$SOCK" -rfbunixmode 0600 -SecurityTypes None \
+      -AcceptCutText=0 -SendCutText=0 -SendPrimary=0 \
+      </dev/null >"$DIR/display.log" 2>&1 9>&-
+    for _ in $(seq 100); do running && break; sleep 0.1; done
+    running || { tail -5 "$DIR/display.log" >&2; exit 1; }
+    use_display
+    setsid -f openbox </dev/null >"$DIR/openbox.log" 2>&1 9>&-
+    for _ in $(seq 50); do xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q 'window id' && break; sleep 0.1; done
+  ) 9>"$DIR/lock" || die "the virtual display did not start"
+  use_display
+}
+
+label_of() {
+  local l
+  l=$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9' '-' | sed 's/--*/-/g; s/^-//' | cut -c1-40 | sed 's/-$//')
+  printf '%s' "${l:-shot}"
+}
+
+is_png() { [ "$(head -c 8 "$1" 2>/dev/null | od -An -tx1 | tr -d ' \n')" = 89504e470d0a1a0a ]; }
+
+# add_frame <png> <label>: copies the file in, then renames it, so a reader never sees half a file.
+add_frame() {
+  mkdir -p "$FRAMES"
+  [ -f "$1" ] || die "no such file: $1"
+  is_png "$1" || die "not a PNG: $1"
+  [ "$(stat -Lc %s "$1")" -le "$MAX_BYTES" ] || die "larger than $MAX_BYTES bytes: $1"
+  # The dock does not show larger images (same limits in vscext/src/recipes.ts).
+  local w h
+  read -r w h < <(od -An -tu4 --endian=big -j16 -N8 "$1")
+  [ "${w:-0}" -ge 1 ] && [ "${h:-0}" -ge 1 ] && [ "$w" -le 16384 ] && [ "$h" -le 16384 ] && [ $((w * h)) -le 16777216 ] \
+    || die "the image is ${w:-0}x${h:-0}; at most 16384 pixels per side and 16777216 in total. Make a smaller screenshot"
+  local name tmp
+  name="$(date +%s%3N)-$(label_of "$2").png"
+  tmp=$(mktemp "$FRAMES/.new.XXXXXX")
+  cp -- "$1" "$tmp" && mv -f -- "$tmp" "$FRAMES/$name" || { rm -f -- "$tmp"; die "cannot save the frame"; }
+  # Names start with the time, so the oldest come first.
+  find "$FRAMES" -maxdepth 1 -type f -name '*.png' -printf '%f\n' | sort | head -n "-$KEEP" \
+    | while IFS= read -r old; do rm -f -- "$FRAMES/$old"; done
+  echo "frame $name"
+}
+
+shot() {
+  running || die "the display does not run; start a program with gui-run first"
+  use_display
+  local t
+  t=$(mktemp -d)
+  scrot "$t/s.png" || { rm -rf -- "$t"; die "the screenshot failed"; }
+  add_frame "$t/s.png" "$1"
+  rm -rf -- "$t"
+}
+
+cmd_run() {
+  [ $# -gt 0 ] || { echo "Usage: gui-run <command> [args]" >&2; exit 2; }
+  start_display
+  # One automatic frame, so the user sees the program without anybody asking for it.
+  local label
+  label=$(label_of "$(basename "$1")")
+  setsid -f bash -c 'sleep 3; exec gui-shot "$1"' _ "$label" </dev/null >/dev/null 2>&1
+  # Toolkits that could pick Wayland or a dummy driver must use this display.
+  export QT_QPA_PLATFORM=xcb GDK_BACKEND=x11 SDL_VIDEODRIVER=x11 ELECTRON_OZONE_PLATFORM_HINT=x11
+  local path=$GUI_CALLER_PATH
+  umask "$GUI_CALLER_UMASK"
+  unset GUI_CALLER_PATH GUI_CALLER_UMASK
+  export PATH="$path"
+  exec "$@"
+}
+
+cmd_shot() {
+  if [ "${1:-}" = --file ]; then
+    [ $# -ge 2 ] || { echo "Usage: gui-shot --file <png> [label]" >&2; exit 2; }
+    add_frame "$2" "${3:-$(basename "$2" .png)}"
+  else
+    shot "${1:-shot}"
+  fi
+}
+
+cmd_status() {
+  local sup=false run=false
+  supported && sup=true
+  running && run=true
+  # Missing until the first frame; a failing find would become the exit code (pipefail).
+  mkdir -p "$FRAMES"
+  find "$FRAMES" -maxdepth 1 -type f -regextype posix-extended -regex '.*/[0-9]{13}-[a-z0-9-]{1,40}\.png' -printf '%f %s\n' 2>/dev/null \
+    | sort -r | head -n "$KEEP" \
+    | jq -cRn --argjson sup "$sup" --argjson run "$run" \
+        '{schema: 1, supported: $sup, running: $run, frames: [inputs | split(" ") | {name: .[0], size: (.[1] | tonumber)}]}'
+}
+
+cmd_frame() {
+  [[ "${1:-}" =~ $NAME_RE ]] || die "bad frame name" 2
+  [ -f "$FRAMES/$1" ] && [ ! -L "$FRAMES/$1" ] || die "no such frame" 3
+  exec head -c "$MAX_BYTES" -- "$FRAMES/$1"
+}
+
+cmd_view() {
+  running || die "the display does not run" 3
+  exec socat - "UNIX-CONNECT:$SOCK"
+}
+
+cmd_open() {
+  [[ "${1:-}" =~ ^[0-9]{1,5}$ ]] && [ "$1" -ge 1 ] && [ "$1" -le 65535 ] || die "bad port" 2
+  local browser b
+  browser=$(find /opt/ms-playwright -maxdepth 3 -type f -name chrome -path '*/chromium-*' 2>/dev/null | sort | tail -1)
+  for b in chromium google-chrome firefox firefox-esr; do [ -n "$browser" ] || browser=$(command -v "$b"); done
+  [ -n "$browser" ] || die "this image has no browser" 4
+  start_display
+  case "$browser" in
+    # A running Firefox locks its profile and takes no page from a second start in this container
+    # (tested), so each start gets its own profile and window.
+    *firefox*) set -- "$1" --profile "$(mktemp -d "$DIR/firefox.XXXXXX")" --no-remote ;;
+    # --no-sandbox: the container allows no user namespaces, so Chromium cannot build its own.
+    # swiftshader: WebGL in software; without a GPU Chromium turns it off otherwise.
+    *) set -- "$1" --no-sandbox --use-angle=swiftshader --user-data-dir="$DIR/browser" --no-first-run --no-default-browser-check \
+         --disable-sync --disable-background-networking --password-store=basic --test-type --start-maximized ;;
+  esac
+  local port=$1; shift
+  setsid -f "$browser" "$@" "http://localhost:$port/" </dev/null >"$DIR/browser.log" 2>&1
+  timeout 15 xdotool search --sync --onlyvisible --class 'chrom|firefox' >/dev/null 2>&1 || die "the browser did not open a window"
+  setsid -f bash -c 'sleep 2; exec gui-shot "$1"' _ "port-$port" </dev/null >/dev/null 2>&1
+}
+
+case "$me" in
+  gui-run)  cmd_run "$@" ;;
+  gui-shot) cmd_shot "$@" ;;
+  *)
+    sub="${1:-}"; [ $# -gt 0 ] && shift
+    case "$sub" in
+      status) cmd_status ;;
+      frame)  cmd_frame "$@" ;;
+      view)   cmd_view ;;
+      open)   cmd_open "$@" ;;
+      *) echo "Usage: gui-ctl status | frame <name> | view | open <port>" >&2; exit 2 ;;
+    esac ;;
+esac

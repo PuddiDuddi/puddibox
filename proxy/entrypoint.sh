@@ -5,7 +5,16 @@
 #                      "example.com"  = exactly that host
 #                      ".example.com" = the domain and all its subdomains
 #                      Never list both forms of the same domain (squid refuses to start).
+# PUDDIBOX_INSTALL_PASSWORD
+#                      set = temporary proxy for installing packages: every public site, but
+#                      only with this password (install.conf). The allowlist is not used.
 set -eu
+
+if [ -n "${PUDDIBOX_INSTALL_PASSWORD:-}" ]; then
+  (umask 077; printf '%s\n' "$PUDDIBOX_INSTALL_PASSWORD" > /run/squid/install-password)
+  unset PUDDIBOX_INSTALL_PASSWORD
+  exec squid -N -f /etc/squid/install.conf
+fi
 
 LIST=/run/squid/allowed_domains.txt
 : > "$LIST"

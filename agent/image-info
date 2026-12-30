@@ -1,0 +1,69 @@
+#!/bin/bash
+# Prints what this image contains as one JSON object. Build-ClaudeSandbox.ps1 runs it after each
+# build and keeps the result for the Images page of the VS Code extension.
+# Nothing is listed by hand: a program is reported only if it is here, with its own version.
+set -u
+share=/usr/local/share/puddibox
+
+# name|command|arguments that print the version
+languages='Node.js|node|--version
+C/C++ (GCC)|g++|--version
+C/C++ (Clang)|clang++|--version
+Go|go|version
+Rust|rustc|--version
+Java|javac|-version
+.NET|dotnet|--version
+Ruby|ruby|--version
+PHP|php|--version
+Perl|perl|--version'
+tools='git|git|--version
+uv|uv|--version
+npm|npm|--version
+Cargo|cargo|--version
+Maven|mvn|--version
+Make|make|--version
+CMake|cmake|--version
+Ninja|ninja|--version
+GDB|gdb|--version
+ripgrep|rg|--version
+jq|jq|--version
+curl|curl|--version
+SSH|ssh|-V
+ffmpeg|ffmpeg|-version
+ImageMagick|convert|-version'
+
+scan() {
+  local name cmd arg version
+  while IFS='|' read -r name cmd arg; do
+    command -v "$cmd" >/dev/null || continue
+    version=$(timeout 20 "$cmd" "$arg" 2>&1 </dev/null | grep -oE '[0-9]+(\.[0-9]+)+' | head -n 1)
+    jq -nc --arg name "$name" --arg version "$version" '{$name, $version}'
+  done
+}
+# uv keeps one folder per Python: cpython-3.12.16-linux-x86_64-gnu
+pythons() {
+  ls /opt/uv-python 2>/dev/null | grep -oE '^cpython-[0-9]+\.[0-9]+\.[0-9]+-' | tr -dc '0-9.\n' | sort -uV |
+    jq -Rsc 'split("\n") | map(select(. != "")) | select(length > 0) | {name: "Python", version: join(", ")}'
+}
+# Playwright keeps its browsers outside PATH.
+browsers() {
+  local exe
+  for exe in "${PLAYWRIGHT_BROWSERS_PATH:-/nonexistent}"/chromium-*/chrome-linux*/chrome; do
+    [ -x "$exe" ] || continue
+    jq -nc --arg version "$("$exe" --version 2>/dev/null | grep -oE '[0-9]+(\.[0-9]+)+' | head -n 1)" '{name: "Chromium (Playwright)", $version}'
+  done
+}
+lines() { jq -Rsc 'split("\n") | map(select(. != ""))' "$1" 2>/dev/null || echo '[]'; }
+
+jq -nc \
+  --arg os "$(. /etc/os-release; echo "Debian $(cat /etc/debian_version 2>/dev/null || echo "$VERSION_ID")")" \
+  --argjson agents "$(jq -Rsc 'split("\n") | map(select(. != "") | split("=") | {id: .[0], version: .[1]})' $share/agents)" \
+  --argjson display "$(gui-ctl status 2>/dev/null | jq -c '.supported == true' || echo false)" \
+  --argjson languages "$({ pythons; scan <<<"$languages"; } | jq -sc .)" \
+  --argjson tools "$({ scan <<<"$tools"; browsers; } | jq -sc .)" \
+  --argjson packages "$(lines $share/added-packages)" \
+  --argjson programs "$(lines $share/added-programs)" \
+  --argjson basePackages "$(lines $share/base-packages)" \
+  --argjson basePrograms "$(lines $share/base-programs)" \
+  '{schema: 1, $os, $agents, $display, $languages, $tools, added: {$packages, $programs},
+    base: {packages: $basePackages, programs: $basePrograms}}'

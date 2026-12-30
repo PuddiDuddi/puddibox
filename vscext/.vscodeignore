@@ -3,3 +3,8 @@ node_modules/**
 tsconfig.json
 PLAN.md
 **/*.map
+
+bundle.cjs
+tests/**
+out/**
+!out/extension.js
