@@ -1,40 +1,69 @@
-# puddibox
-
 <p align="center">
-  <img src="img/puddibox.png" alt="A pixel-art pudding guard with a flashlight watches a crab with a terminal face. The crab works on a laptop inside a fenced sandbox." width="800">
+  <img src="img/hero.svg" width="100%" alt="puddibox. AI agents work on your project, not on the rest of your PC. In a terminal an agent tries to read Windows files, reach the internet, commit to Git and read the API key. Every attempt fails while a stern caramel pudding watches.">
 </p>
 
-**A playpen for AI coding agents on Windows.** Claude Code or Codex works on your project, but it cannot get to the rest of your PC.
+<p align="center">
+  <b>Claude Code and Codex in a locked box on Windows, run from VS Code.</b><br>
+  <a href="#get-started">Get started</a> &nbsp;·&nbsp; <a href="#how-it-works">How it works</a> &nbsp;·&nbsp; <a href="#what-it-does-not-do">What it does not do</a> &nbsp;·&nbsp; <a href="AGENTS.md">For AI agents</a>
+</p>
 
-## Why?
+An AI agent runs commands on your computer. One bad package or web page can turn it against you.
+puddibox lets it work on **one project folder** and keeps it away from everything else. The picture above shows real answers from a session.
 
-An AI agent runs commands on your computer. One bad web page or package can trick it into reading your files or leaking your keys.
-puddibox puts the agent in a locked box:
+## One panel for everything
 
-- **It sees one folder**: your project. Not your documents, not your other projects.
-- **It never sees your key.** A guard outside the box adds the key to each request.
-- **It has no internet**, except the sites you allow. One click adds npm, pip, Cargo and others.
-- **It cannot commit.** You look at the changes in VS Code and decide.
+<img src="img/dock.png" align="right" width="300" alt="The puddibox panel in VS Code: the agent asks to install a package, a live view of the app it is testing, and the list of changed files.">
 
-You keep working in VS Code on Windows as usual.
+**It asks, you click.** The agent needs a package? You see the name and the reason, and you decide.
 
-## Start
+**You see what it sees.** When it tests an app with a window, the picture is in the panel. You can take over the mouse.
 
-You need Windows 11, [VS Code](https://code.visualstudio.com), [Git](https://git-scm.com), [Node.js](https://nodejs.org) 20+ and Windows Terminal.
+**Nothing slips in.** The agent cannot commit. Every changed file waits for you, and files that can run code are marked.
 
-**1. Get it.** In PowerShell (not as administrator):
+**It can test on real Windows.** Turn on Windows Sandbox and the agent gets a throwaway Windows without internet for installers and `.exe` files.
+
+**It feels like home.** The files stay in your folder and VS Code stays as it is. Press `Ctrl+Alt+C` and the agent starts.
+
+<br clear="right">
+
+## All your agents in one place
+
+<img src="img/overview.png" alt="The overview: three running sessions with their agent, image and start time, and the details of the current one.">
+
+## Click together the tools it needs
+
+Python, Node.js, Go, Rust, Java, C++, .NET or any Debian package. One button updates everything, and you get a reminder after 7 days.
+
+<img src="img/images.png" alt="The Images page: languages as switches and packages as a list.">
+
+## Open only the sites it needs
+
+Everything is closed at the start. Templates open npm, PyPI, Cargo and others with one click.
+
+<img src="img/network.png" alt="The Network page: the domains of the project and templates for package managers, documentation and GitHub.">
+
+## How it works
+
+<img src="img/how-it-works.svg" width="100%" alt="The agent runs in a box and shares one project folder with your PC. It reaches the outside only through two guards: one opens the sites you allow, the other adds your key and talks to the AI service.">
+
+The box is a Linux container from WSL. It checks its own walls at every start. If one check fails, the agent does not start.
+
+## Get started
+
+You need Windows 11, [VS Code](https://code.visualstudio.com), [Git](https://git-scm.com), [Node.js](https://nodejs.org) 20 or newer, and Windows Terminal.
+Use a normal PowerShell window, not an administrator one.
+
+**1. Build the box** (a few minutes)
 
 ```powershell
 wsl --update
 git clone https://github.com/PuddiDuddi/puddibox $env:USERPROFILE\puddibox
 cd $env:USERPROFILE\puddibox
+Set-ExecutionPolicy -Scope Process Bypass
 .\Build-ClaudeSandbox.ps1
 ```
 
-The last line builds the box. It takes a few minutes. If Windows blocks the script, first run
-`Set-ExecutionPolicy -Scope Process Bypass`.
-
-**2. Add the VS Code extension:**
+**2. Add the panel to VS Code**
 
 ```powershell
 cd vscext
@@ -43,55 +72,40 @@ npm run package
 code --install-extension (Get-ChildItem puddibox-*.vsix | Sort-Object LastWriteTime | Select-Object -Last 1).FullName
 ```
 
-**3. Close two gaps on Windows.** They stop files in a project from running by themselves:
+**3. Lock the back doors on Windows** (once)
 
 ```powershell
 git config --global safe.bareRepository explicit
 setx NoDefaultCurrentDirectoryInExePath 1
-wslc settings        # in the file that opens, set under "session:"   hostLoopback: none
+wslc settings                    # in the file, under "session:", set   hostLoopback: none
 wslc system session terminate
 ```
 
-Then copy the entries from `vscode\settings.json` to your VS Code user settings.
+Then copy the entries from `vscode\settings.json` into your VS Code user settings.
+These steps stop files in a project from running on Windows by themselves.
 
-**4. Go.** Restart VS Code, open a project that has a Git repository, and press `Ctrl+Alt+P` for the puddibox panel.
-Click **Store key**, then **Start**.
+**4. Start**
 
-| Agent | Which key |
-|---|---|
-| Claude Code | run `claude setup-token` (subscription), or use an API key |
-| Codex | an API key. Codex does not ask before it runs commands |
+Restart VS Code and open a project with a Git repository. Press `Ctrl+Alt+P`, click **Store key**, then **Start**.
 
-## Every day
+- **Claude Code:** a token from `claude setup-token` (subscription) or an API key.
+- **Codex:** an API key. Codex does not ask before it runs commands.
 
-| I want to… | Do this |
-|---|---|
-| start the agent | `Ctrl+Alt+C` |
-| start it without questions | `Ctrl+Alt+Shift+C` |
-| see what it changed | **Review all** in the panel |
-| add Python, Node.js, Go, Rust, Java, C++ or .NET | **Setup → Images → New image** |
-| let it reach a site | **Setup → Network** |
-| see its web page or app window | the preview in the panel |
-| test on real Windows | turn on **Windows Sandbox** in the panel |
-| get new versions | **Setup → Images → Update everything** (it reminds you after 7 days) |
+Stuck? Ask your AI agent: *“Read AGENTS.md and help me set up puddibox.”*
 
-## Good to know
+## Try to break out
 
-- **Read the changes before you run them on Windows.** The box stops the agent, not the code you take out of it.
-- **Every site you allow is also a way out.** The agent could send your code there. Allow only what you need.
-- For the usage bar, the extension reads the Windows login of Claude Code when no session gives the data.
-  Turn it off with `puddibox.usage.autoReadLogin`.
-- This is a hobby project, not a security product. It is as strong as WSL containers are.
+Do not take our word for it. In the panel, open **⋯ → Shell** and type the commands from the picture at the top. You get the same view as the agent.
 
-## More
+## What it does not do
 
-- [AGENTS.md](AGENTS.md): all details, options and problems. Written for AI agents, so you can also ask yours:
-  *“Read AGENTS.md and help me set up puddibox.”*
-- [vscext/README.md](vscext/README.md): the VS Code extension.
+- **It does not check the code.** Read the changes before you run them on Windows. Outside the box, nothing holds them back.
+- **It does not watch the sites you allow.** The agent can send your code to any of them, so keep the list short.
+- **It is not a security product.** It is a hobby project, and as strong as WSL containers are.
 
-## Credits
+One more thing: for the usage bar, the extension can read the Windows login of Claude Code when no session gives the data.
+Turn it off with `puddibox.usage.autoReadLogin`.
 
-The network design and the Squid configuration come from [pisinger/wslc-agent-sandbox](https://github.com/pisinger/wslc-agent-sandbox)
-by Pit Singert (MIT). Other parts: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). The picture was made with ChatGPT.
+---
 
-[MIT License](LICENSE). Unofficial: not affiliated with Anthropic or OpenAI.
+<sub>[MIT](LICENSE) · Unofficial, not affiliated with Anthropic or OpenAI · Network design and Squid rules from [pisinger/wslc-agent-sandbox](https://github.com/pisinger/wslc-agent-sandbox) by Pit Singert · [Third-party notices](THIRD_PARTY_NOTICES.md) · Screenshots show sample projects</sub>

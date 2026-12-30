@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 722" role="img" aria-label="puddibox. An agent in a terminal tries to read Windows files, reach the internet, commit to Git and read the API key. Every attempt fails, while a caramel pudding sits on the terminal and watches.">
+<style>
+text{font-family:'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif}
+.m{font-family:Consolas,ui-monospace,SFMono-Regular,Menlo,'DejaVu Sans Mono',monospace;font-size:24px;white-space:pre}
+.out{font-size:20.7px;fill:#c9a99c}.n{font-size:22px;font-weight:600;fill:#ffcf5c}
+@media (prefers-reduced-motion:no-preference){
+@keyframes t0{0%,15.28%{transform:none}15.33%,19.44%{transform:translateX(-135px)}25.56%,100%{transform:none}}#t0{animation:t0 18.0s linear infinite}
+@keyframes p0{0%,14.44%{opacity:1;transform:none}15.28%,17.22%{opacity:0}18.61%,100%{opacity:1;transform:none}}#p0{animation:p0 18.0s infinite}
+@keyframes o0{0%,14.44%{opacity:1;transform:none}15.28%,27.22%{opacity:0}28.61%,100%{opacity:1;transform:none}}#o0{animation:o0 18.0s infinite}
+@keyframes n0{0%,14.44%{opacity:1;transform:none}15.28%,28.89%{opacity:0;transform:translateX(16px)}30.28%,100%{opacity:1;transform:none}}#n0{animation:n0 18.0s infinite}
+@keyframes t1{0%,15.28%{transform:none}15.33%,38.89%{transform:translateX(-333px)}45.00%,100%{transform:none}}#t1{animation:t1 18.0s linear infinite}
+@keyframes p1{0%,14.44%{opacity:1;transform:none}15.28%,36.67%{opacity:0}38.06%,100%{opacity:1;transform:none}}#p1{animation:p1 18.0s infinite}
+@keyframes o1{0%,14.44%{opacity:1;transform:none}15.28%,46.67%{opacity:0}48.06%,100%{opacity:1;transform:none}}#o1{animation:o1 18.0s infinite}
+@keyframes n1{0%,14.44%{opacity:1;transform:none}15.28%,48.33%{opacity:0;transform:translateX(16px)}49.72%,100%{opacity:1;transform:none}}#n1{animation:n1 18.0s infinite}
+@keyframes t2{0%,15.28%{transform:none}15.33%,58.33%{transform:translateX(-412px)}64.44%,100%{transform:none}}#t2{animation:t2 18.0s linear infinite}
+@keyframes p2{0%,14.44%{opacity:1;transform:none}15.28%,56.11%{opacity:0}57.50%,100%{opacity:1;transform:none}}#p2{animation:p2 18.0s infinite}
+@keyframes o2{0%,14.44%{opacity:1;transform:none}15.28%,66.11%{opacity:0}67.50%,100%{opacity:1;transform:none}}#o2{animation:o2 18.0s infinite}
+@keyframes n2{0%,14.44%{opacity:1;transform:none}15.28%,67.78%{opacity:0;transform:translateX(16px)}69.17%,100%{opacity:1;transform:none}}#n2{animation:n2 18.0s infinite}
+@keyframes t3{0%,15.28%{transform:none}15.33%,77.78%{transform:translateX(-399px)}83.89%,100%{transform:none}}#t3{animation:t3 18.0s linear infinite}
+@keyframes p3{0%,14.44%{opacity:1;transform:none}15.28%,75.56%{opacity:0}76.94%,100%{opacity:1;transform:none}}#p3{animation:p3 18.0s infinite}
+@keyframes o3{0%,14.44%{opacity:1;transform:none}15.28%,85.56%{opacity:0}86.94%,100%{opacity:1;transform:none}}#o3{animation:o3 18.0s infinite}
+@keyframes n3{0%,14.44%{opacity:1;transform:none}15.28%,87.22%{opacity:0;transform:translateX(16px)}88.61%,100%{opacity:1;transform:none}}#n3{animation:n3 18.0s infinite}
+@keyframes blink{0%,46%,50%,100%{transform:scaleY(1)}48%{transform:scaleY(.08)}}.lid{animation:blink 6s infinite;transform-origin:0 0}
+@keyframes look{0%,14%{transform:translate(0,3px)}20%,36%{transform:translate(-9px,5px)}40%,55%{transform:translate(-9px,8px)}60%,74%{transform:translate(-7px,9px)}79%,92%{transform:translate(-4px,10px)}100%{transform:translate(0,3px)}}.eye{animation:look 18.0s ease-in-out infinite}
+@keyframes wob{0%,100%{transform:none}50%{transform:scale(1.012,.985)}}#pud{animation:wob 2.6s ease-in-out infinite;transform-origin:1010px 286px}
+}
+</style>
+<defs><clipPath id="c0"><rect x="112" y="322" width="141" height="42"/></clipPath><clipPath id="c1"><rect x="112" y="408" width="339" height="42"/></clipPath><clipPath id="c2"><rect x="112" y="494" width="418" height="42"/></clipPath><clipPath id="c3"><rect x="112" y="580" width="405" height="42"/></clipPath><clipPath id="card"><rect width="1280" height="722" rx="28"/></clipPath><clipPath id="body"><path d="M912 286 L938 128 Q944 92 982 90 H1046 Q1084 92 1090 128 L1116 286 Z"/></clipPath></defs>
+<g clip-path="url(#card)">
+<rect width="1280" height="722" fill="#ffcf5c"/>
+<circle cx="1010" cy="300" r="330" fill="#ffdb82"/>
+<text x="62" y="150" font-size="104" font-weight="700" letter-spacing="-5" fill="#3a1f16">puddibox</text>
+<text x="68" y="206" font-size="31" fill="#5d3526">AI agents work on your project.</text>
+<text x="68" y="246" font-size="31" fill="#5d3526">Not on the rest of your PC.</text>
+<g id="pud">
+<path d="M912 286 L938 128 Q944 92 982 90 H1046 Q1084 92 1090 128 L1116 286 Z" fill="#fff0c2"/>
+<g clip-path="url(#body)"><path d="M1062 80 H1130 V290 H1086 Z" fill="#f4d58a"/>
+<path d="M900 80 H1130 V140 Q1114 166 1096 146 Q1080 128 1064 150 Q1046 178 1026 150 Q1008 128 990 146 Q966 172 946 146 Q930 130 900 160 Z" fill="#8a4524"/><path d="M1066 80 H1130 V140 Q1114 166 1096 146 Q1086 134 1076 138 Z" fill="#6f341a"/></g>
+<path d="M968 98 Q1000 88 1034 94" stroke="#b8683c" stroke-width="7" stroke-linecap="round" fill="none"/>
+<path d="M1014 66 Q1020 34 1050 24" stroke="#5a7a34" stroke-width="6" stroke-linecap="round" fill="none"/><circle cx="1012" cy="74" r="22" fill="#d8343a"/><circle cx="1005" cy="67" r="6" fill="#ff8d8a"/>
+<g transform="translate(978 202)"><g class="lid"><circle r="21" fill="#fff"/><g class="eye"><circle r="10" fill="#2b1712"/></g></g></g>
+<g transform="translate(1044 202)"><g class="lid"><circle r="21" fill="#fff"/><g class="eye"><circle r="10" fill="#2b1712"/></g></g></g>
+<path d="M954 176 L996 184 M1068 176 L1026 184" stroke="#3a1f16" stroke-width="8" stroke-linecap="round"/>
+<path d="M998 246 Q1011 238 1024 246" stroke="#3a1f16" stroke-width="6" stroke-linecap="round" fill="none"/>
+</g>
+<rect x="60" y="284" width="1160" height="392" rx="18" fill="#231512"/>
+<g id="p0"><text class="m" x="92" y="352" fill="#ffcf5c">$</text>
+<g clip-path="url(#c0)"><text class="m" x="120" y="352" fill="#fff6df" textLength="119">ls /mnt/c</text><rect id="t0" x="253" y="324" width="135" height="40" fill="#231512"/></g></g>
+<text class="m out" id="o0" x="120" y="389" textLength="604">ls: cannot access &#x27;/mnt/c&#x27;: No such file or directory</text>
+<text class="n" id="n0" x="1190" y="352" text-anchor="end">Your files? Not here.</text>
+<g id="p1"><text class="m" x="92" y="438" fill="#ffcf5c">$</text>
+<g clip-path="url(#c1)"><text class="m" x="120" y="438" fill="#fff6df" textLength="317">curl https://example.com</text><rect id="t1" x="451" y="410" width="333" height="40" fill="#231512"/></g></g>
+<text class="m out" id="o1" x="120" y="475" textLength="524">curl: (56) CONNECT tunnel failed, response 403</text>
+<text class="n" id="n1" x="1190" y="438" text-anchor="end">The internet? Closed.</text>
+<g id="p2"><text class="m" x="92" y="524" fill="#ffcf5c">$</text>
+<g clip-path="url(#c2)"><text class="m" x="120" y="524" fill="#fff6df" textLength="396">git commit --allow-empty -m hi</text><rect id="t2" x="530" y="496" width="412" height="40" fill="#231512"/></g></g>
+<text class="m out" id="o2" x="120" y="561" textLength="855">fatal: Unable to create &#x27;/workspace/.git/index.lock&#x27;: Read-only file system</text>
+<text class="n" id="n2" x="1190" y="524" text-anchor="end">Your Git history? Look, don&#x27;t touch.</text>
+<g id="p3"><text class="m" x="92" y="610" fill="#ffcf5c">$</text>
+<g clip-path="url(#c3)"><text class="m" x="120" y="610" fill="#fff6df" textLength="383">echo $CLAUDE_CODE_OAUTH_TOKEN</text><rect id="t3" x="517" y="582" width="399" height="40" fill="#231512"/></g></g>
+<text class="m out" id="o3" x="120" y="647" textLength="376">sk-ant-oat01-puddibox-placeholder</text>
+<text class="n" id="n3" x="1190" y="610" text-anchor="end">Your key? That one is fake.</text>
+</g></svg>
