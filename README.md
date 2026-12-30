@@ -11,10 +11,10 @@
 An AI agent runs commands on your computer. One bad web page or package can trick it into reading your files or leaking your keys.
 puddibox puts the agent in a locked box:
 
-- 📁 **It sees one folder**: your project. Not your documents, not your other projects.
-- 🔑 **It never sees your key.** A guard outside the box adds the key to each request.
-- 🌍 **It has no internet**, except the sites you allow. One click adds npm, pip, Cargo and others.
-- 🧾 **It cannot commit.** You look at the changes in VS Code and decide.
+- **It sees one folder**: your project. Not your documents, not your other projects.
+- **It never sees your key.** A guard outside the box adds the key to each request.
+- **It has no internet**, except the sites you allow. One click adds npm, pip, Cargo and others.
+- **It cannot commit.** You look at the changes in VS Code and decide.
 
 You keep working in VS Code on Windows as usual.
 
