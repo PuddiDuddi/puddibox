@@ -1,4 +1,5 @@
 import { isApiDomain } from './launcher';
+import { sessionDomains } from './sessionDomains';
 import { SessionInfo } from './types';
 import { runWslc } from './wslc';
 
@@ -21,9 +22,10 @@ kill -HUP "$(pidof squid)"
 sleep 1
 pidof squid >/dev/null || { echo "the proxy stopped" >&2; exit 1; }`;
 
-/** Replaces the allowlist of a running session. Returns an error text, or undefined when done. */
-export async function applyLive(s: SessionInfo, extra: string[]): Promise<string | undefined> {
+/** Replaces the allowlist of a running session: the list of the project, and what was opened for this session only. Returns an error text, or undefined when done. */
+export async function applyLive(s: SessionInfo, project: string[]): Promise<string | undefined> {
   if (!s.egressContainer) return 'the session has no egress proxy';
+  const extra = [...project, ...sessionDomains(s)];
   const api = extra.find(isApiDomain);
   if (api) return `${api} would open the API of an agent; remove it from the list`;
   const r = await runWslc(['exec', s.egressContainer, 'sh', '-c', APPLY, 'sh', ...reduceDomains(extra)], { timeoutMs: 20000 });

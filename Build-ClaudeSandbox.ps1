@@ -7,7 +7,7 @@
   Every folder agent\images\<name> with a Dockerfile is an extra agent image with more tools,
   claude-sandbox:<name>. It is built when -Images names it, and rebuilt on every later run, so
   all images have the same agent versions.
-  The agents are the one chosen in Setup > Settings and those built before (agents in settings.json).
+  The agents are the one chosen in the puddibox Settings tab and those built before (agents in settings.json).
 
 .EXAMPLE
   .\Build-ClaudeSandbox.ps1

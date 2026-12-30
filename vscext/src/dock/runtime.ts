@@ -10,6 +10,8 @@ import { runWslc, wslcPath } from '../wslc';
 import { liveView, panel } from '../panels';
 import { runLauncher } from '../terminal';
 import { webServers } from '../preview';
+import { DomainQuestion, alreadyOpen, domainQuestion, openDomains } from '../domainAsk';
+import { sessionProposal } from '../review';
 
 const gui = '/usr/local/bin/gui-ctl',
   tools = '/usr/local/bin/tools-ctl';
@@ -41,7 +43,8 @@ export function runtime(
     dir = '',
     watch: fs.FSWatcher | undefined,
     win: ReturnType<typeof question>,
-    install: ReturnType<typeof question>;
+    install: ReturnType<typeof question>,
+    site: DomainQuestion | undefined;
   let denied = false,
     busy = false,
     failure = '',
@@ -59,7 +62,9 @@ export function runtime(
   const rejected = new Set<string>();
   let sent = '',
     prior = '',
-    installKey = '';
+    installKey = '',
+    siteKey = '',
+    siteDone = '';
   function post(data: object) {
     screen.post(data);
   }
@@ -67,6 +72,7 @@ export function runtime(
     const state = {
       win,
       install: install ? { ...install, token: installKey } : undefined,
+      site: site ? { ...site, token: siteKey } : undefined,
       denied,
       busy,
       failure,
@@ -77,12 +83,14 @@ export function runtime(
       prior = now;
       post({ type: 'questions', state });
     }
-    for (const q of [win, install])
+    for (const q of [win, install, site])
       if (q && !notice.includes(q.id)) {
         notice = (notice + q.id).slice(-1800);
         void vscode.window
           .showInformationMessage(
-            'command' in q ? 'The agent wants to use Windows' : 'The agent needs a package for this session',
+            'command' in q ? 'The agent wants to use Windows'
+              : 'domains' in q ? `The agent asks to reach ${q.domains.join(', ')}`
+                : 'The agent needs a package for this session',
             'Show request',
           )
           .then((p) => {
@@ -99,7 +107,7 @@ export function runtime(
     watch = undefined;
     dir = '';
     agent = '';
-    win = install = undefined;
+    win = install = site = undefined;
     notice = failure = '';
     busy = denied = canInstall = canGui = live = false;
     cache.clear();
@@ -162,11 +170,17 @@ export function runtime(
         install = undefined;
         failure = '';
       }
+      if (site && site.expires <= Date.now()) site = undefined;
       publish();
       if (canInstall && !busy && Date.now() - last >= 5000) {
         last = Date.now();
         const r = await runWslc(['exec', '-u', 'claude', agent, tools, 'status'], { timeoutMs: 4500 });
         if (key !== id || busy) return;
+        if (r.code === 0) {
+          sessionProposal(project, agent, r.stdout);
+          await domainAsked(r.stdout);
+          if (key !== id || busy) return;
+        }
         const before = JSON.stringify(install);
         try {
           install = r.code === 0 ? question(r.stdout, false) : undefined;
@@ -179,6 +193,27 @@ export function runtime(
     } finally {
       checking = false;
     }
+  }
+  const session = () => watcher.sessions.find((s) => s.running && s.agentContainer === agent);
+  const answerDomain = (q: DomainQuestion, state: string) =>
+    runWslc(['exec', '-u', '0', agent, tools, 'state', q.id, state]);
+  async function domainAsked(status: string) {
+    const q = domainQuestion(status);
+    // One that is answered here can stay in the container for a moment.
+    if (!q || q.id === siteDone) {
+      site = undefined;
+      return;
+    }
+    const s = session();
+    if (s && alreadyOpen(ctx, project, s, q.domains)) {
+      siteDone = q.id;
+      site = undefined;
+      await answerDomain(q, 'allowed');
+      return;
+    }
+    if (JSON.stringify(q) === JSON.stringify(site)) return;
+    site = q;
+    siteKey = randomUUID();
   }
   async function frames() {
     if (polling || !connected() || !canGui || !screen.visible()) return;
@@ -275,13 +310,13 @@ export function runtime(
         const why = r.stderr.trim().split(/\r?\n/).at(-1)?.slice(0, 200);
         const pick =
           r.code === 4
-            ? await vscode.window.showInformationMessage('This image has no browser.', 'Open preview')
+            ? await vscode.window.showInformationMessage('This image has no browser.', 'Open in browser')
             : await vscode.window.showWarningMessage(
                 `Port ${arg} could not be opened in the sandbox browser. An older image has to be rebuilt first.` +
                   (why ? ` (${why})` : ''),
-                'Open preview',
+                'Open in browser',
               );
-        if (pick) await vscode.commands.executeCommand('puddibox.preview');
+        if (pick) await vscode.commands.executeCommand('puddibox.openBrowser', Number(arg));
       }
     }
     if (['allowWin', 'denyWin', 'allowAgain'].includes(action) && dir) {
@@ -301,15 +336,27 @@ export function runtime(
       win = undefined;
       publish();
     }
+    if (['siteSession', 'siteAlways', 'siteNo'].includes(action)) {
+      const q = site,
+        s = session();
+      if (!q || !s || arg !== siteKey || q.expires <= Date.now()) return;
+      siteDone = q.id;
+      site = undefined;
+      publish();
+      const error = action === 'siteNo' ? undefined : await openDomains(ctx, project, s, q.domains, action === 'siteAlways');
+      if (error) void vscode.window.showErrorMessage(`puddibox: ${error}`);
+      if (id === key) await answerDomain(q, action === 'siteNo' ? 'refused' : error ? 'failed' : 'allowed');
+      return;
+    }
     if (!canInstall || busy) return;
     if (action === 'rootShell') {
-      await runLauncher(['-Path', project, '-RootShell'], 'Sandbox · Terminal');
+      await runLauncher(['-Path', project, '-RootShell'], 'Sandbox · Root shell');
       return;
     }
     if (action === 'retryShell' && failure) {
       failure = '';
       publish();
-      await runLauncher(['-Path', project, '-RootShell'], 'Sandbox · Terminal');
+      await runLauncher(['-Path', project, '-RootShell'], 'Sandbox · Root shell');
       return;
     }
     const q = install;
@@ -317,7 +364,7 @@ export function runtime(
     const args = ['-Path', project, '-RequestId', q.id];
     if (action === 'refusePkg') {
       await runWslc(['exec', '-u', '0', agent, tools, 'state', q.id, 'refused']);
-    } else if (action === 'pkgShell') await runLauncher([...args, '-RootShell'], 'Sandbox · Terminal');
+    } else if (action === 'pkgShell') await runLauncher([...args, '-RootShell'], 'Sandbox · Root shell');
     else if (action === 'installPkg') {
       busy = true;
       failure = '';

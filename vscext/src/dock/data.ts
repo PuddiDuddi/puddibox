@@ -3,29 +3,51 @@ import * as vscode from 'vscode';
 import * as fs from 'fs';
 import { AgentImage, getAgentImage, imageRef, listAgentImages } from '../agentImage';
 import { getExtraDomains } from '../allowlist';
+import { covers } from '../domains';
+import { sessionDomains } from '../sessionDomains';
+import { HostChecks, hostChecks } from '../hostChecks';
+import { parseProxyLog } from '../proxyLog';
+import { ApiLog, parseApiLog } from '../apiLog';
 import { isInternetOpen } from '../internet';
 import { sessionName } from '../names';
-import { domainLines } from '../netTemplates';
+import { isStarting } from '../starting';
 import { lastUpdate, updatedText } from '../updates';
 import { agentInImage, agentName, chosenProvider } from '../provider';
 import { WebServers, previewPort, webServers } from '../preview';
-import { FileChange, listChanges } from '../gitChanges';
+import { FileChange, gitPath, listChanges } from '../gitChanges';
+import { ReviewState, reviewState } from '../review';
 import { dataDir, isLocalFolder } from '../home';
 import { isChange, openAlerts } from '../reviewState';
 import { access, WsbMode, getWsbMode } from '../wsbMode';
-import { currentProjectPath, getProjectStatus, launcherPath, statusError } from '../launcher';
+import { currentProjectPath, getProjectStatus, isApiDomain, launcherPath, statusError } from '../launcher';
 import { runWslc } from '../wslc';
 import { LastReview, ProjectStatus, ReviewChange, SessionInfo, SessionMode, SessionWatcher } from '../types';
 
-/** Files listed in the dock; "Review all" always opens every change. */
-const MAX_FILES = 5;
+/** Files listed in the page; "Review all" always opens every change. */
+const MAX_FILES = 500;
+/** Lines of the log that are read; older requests drop out of the counts. */
+const LOG_LINES = 2000;
+const API_LOG_LINES = 400;
 
 export type VolumeKind = 'config' | 'venv' | 'uvCache';
 export const VOLUME_KINDS: readonly VolumeKind[] = ['config', 'venv', 'uvCache'];
-const VOLUME_LABEL: Record<VolumeKind, string> = { config: 'config', venv: 'venv', uvCache: 'uv cache' };
 
 /** Everything the dock shows. Plain JSON: it is posted to the webview, which renders text only. */
 export interface DockState {
+  /** The puddibox page of this project is on screen, so the side bar is only the session list. */
+  wide?: boolean;
+  /** The side bar is on screen. */
+  sidebar?: boolean;
+  /** A commit that the agent proposed. */
+  commit?: ReviewState;
+  /** What a start still needs; absent while a session runs. Undefined done: could not be checked. */
+  setup?: SetupStep[];
+  /** The last session of this project that the launcher reviewed. */
+  lastSession?: { when: string; flagged: number; leftover: boolean };
+  /** From the log of the egress proxy of the running session: hosts it denied, and requests per host. */
+  net?: { blocked: { domain: string; count: number }[]; requests: [string, number][] };
+  /** Requests of the running session to the API of the agent, from the log of the API proxy. */
+  api?: ApiLog;
   /** Version of the running extension code. */
   version: string;
   theme: 'atrament' | 'vscode';
@@ -36,6 +58,8 @@ export interface DockState {
   /** The launcher lives inside a sandboxed project folder (rule 6). */
   launcherInProject?: string;
   session?: { mode: SessionMode; auth: string; since?: string; containers: { role: string; name: string }[] };
+  /** A start was clicked and the container is not there yet. */
+  starting?: boolean;
   /** Web servers in the running session, and the port that the preview shows. */
   web?: WebServers & { previewPort?: number };
   /** Whether the running session reaches every site. Absent when unknown or without a session. */
@@ -61,11 +85,9 @@ export interface DockState {
       canDelete: boolean;
     }[];
   };
-  volumes: { kind: VolumeKind; label: string; name: string; removable: boolean }[];
+  volumes: { kind: VolumeKind; name: string; removable: boolean }[];
   tokenStored: boolean;
   images: { state: 'ok' | 'missing' | 'unknown'; built: string; missing: string[] };
-  /** The domains as the dock lists them, with templates in one line. */
-  domainLines?: { name: string; title?: string }[];
   /** Set when the last full update of the images is 7 days old or more. */
   updateDue?: string;
   /** Agent image of this project. Absent when the project status is unknown. */
@@ -85,6 +107,8 @@ export interface DockState {
     sessionMode?: WsbMode;
   };
 }
+
+export interface SetupStep { id: 'wslc' | 'host' | 'git' | 'images' | 'key'; done?: boolean; missing?: string[] }
 
 /** The review whose alerts the dock shows; the alert actions read it. */
 let shownReview: { project: string; review: LastReview; changes: ReviewChange[] } | undefined;
@@ -178,6 +202,62 @@ export function invalidateImages(): void {
   imageCache = undefined;
 }
 
+let hostCache: { at: number; value: HostChecks } | undefined;
+const HOST_TTL_MS = 60_000;
+
+async function host(force: boolean): Promise<HostChecks> {
+  if (force || !hostCache || Date.now() - hostCache.at > HOST_TTL_MS) hostCache = { at: Date.now(), value: await hostChecks(await gitPath()) };
+  return hostCache.value;
+}
+
+const logCache = new Map<string, { at: number; text: string }>();
+
+/** The end of the log of a container, at most 4 s old. */
+async function logText(container: string, lines: number): Promise<string> {
+  const now = Date.now();
+  for (const [name, c] of logCache) if (now - c.at > 4000) logCache.delete(name);
+  let text = logCache.get(container)?.text;
+  if (text === undefined) {
+    // The agent chooses the addresses, so lines can be long.
+    const r = await runWslc(['container', 'logs', '-n', String(lines), container], { maxBuffer: 32 * 1024 * 1024 });
+    text = r.code === 0 ? `${r.stdout}\n${r.stderr}` : '';
+    logCache.set(container, { at: Date.now(), text });
+  }
+  return text;
+}
+
+/** Blocked hosts and request counts of the running session. */
+async function network(egress: string, domains: string[], open: boolean): Promise<DockState['net']> {
+  const log = parseProxyLog(await logText(egress, LOG_LINES));
+  const blocked = open ? [] : [...log.denied]
+    .filter(([d]) => !covers(domains, d) && !isApiDomain(d))
+    .map(([domain, count]) => ({ domain, count }))
+    .sort((a, b) => b.count - a.count || a.domain.localeCompare(b.domain));
+  return { blocked, requests: [...log.allowed] };
+}
+
+/** Git checks the project folder itself; the launcher refuses a project without its own .git folder. */
+function hasGit(project: string): boolean {
+  try { return fs.lstatSync(path.join(project, '.git')).isDirectory(); } catch { return false; }
+}
+
+async function setupSteps(project: string, st: ProjectStatus, images: DockState['images'], wslc: boolean, force: boolean): Promise<SetupStep[]> {
+  const h = await host(force);
+  const checks = [h.safeBare, h.noCwdExe, h.loopback];
+  const missing = [
+    h.safeBare === false ? 'safeBare' : '',
+    h.noCwdExe === false ? 'noCwdExe' : '',
+    h.loopback === false ? 'loopback' : '',
+  ].filter(Boolean);
+  return [
+    { id: 'wslc', done: wslc },
+    { id: 'host', done: missing.length ? false : checks.every((x) => x === true) ? true : undefined, missing },
+    { id: 'git', done: hasGit(project) },
+    { id: 'images', done: images.state === 'unknown' ? undefined : images.state === 'ok' },
+    { id: 'key', done: st.tokenStored },
+  ];
+}
+
 export async function buildDockState(ctx: vscode.ExtensionContext, watcher: SessionWatcher, force = false): Promise<DockState> {
   const cfg = vscode.workspace.getConfiguration('puddibox');
   const base: DockState = {
@@ -212,6 +292,7 @@ export async function buildDockState(ctx: vscode.ExtensionContext, watcher: Sess
   base.features=Array.isArray(st.features)?st.features:[];
   const mine = running.find((s) => s.id === st.id);
   const idle = !mine;
+  if (idle) base.starting = isStarting(project);
   base.project = { name: sessionName(ctx, st.id, path.basename(project) || project), path: project, id: st.id };
   const folders = new Set<string>([project]);
   for (const s of running) if (s.projectPath) folders.add(s.projectPath);
@@ -233,6 +314,7 @@ export async function buildDockState(ctx: vscode.ExtensionContext, watcher: Sess
   const r = st.lastReview;
   if (r && typeof r.at === 'string') {
     const changes = (Array.isArray(r.changes) ? r.changes : []).filter(isChange);
+    base.lastSession = { when: reviewWhen(r), flagged: openAlerts(ctx, project, r).length, leftover: r.kind === 'leftover' };
     shownReview = { project, review: r, changes };
     const open = openAlerts(ctx, project, r);
     if (open.length) {
@@ -258,7 +340,9 @@ export async function buildDockState(ctx: vscode.ExtensionContext, watcher: Sess
   const changes = await listChanges(project);
   if (changes) base.changes = { total: changes.length, files: changes.slice(0, MAX_FILES) };
 
-  base.volumes = VOLUME_KINDS.map((k) => ({ kind: k, label: VOLUME_LABEL[k], name: st.volumes[k], removable: idle }));
+  base.commit = await reviewState(project);
+
+  base.volumes = VOLUME_KINDS.map((k) => ({ kind: k, name: st.volumes[k], removable: idle }));
   base.tokenStored = st.tokenStored;
   base.providers = st.providers?.map((p) => ({ id: p.id, name: p.name }));
 
@@ -280,9 +364,16 @@ export async function buildDockState(ctx: vscode.ExtensionContext, watcher: Sess
   }
 
   for (const d of getExtraDomains(ctx, project, st.id)) base.domains.push({ name: d, note: 'project' });
-  base.domainLines = domainLines(base.domains.map((d) => d.name));
+  if (mine) for (const d of sessionDomains(mine)) if (!base.domains.some((x) => x.name === d)) base.domains.push({ name: d, note: 'session' });
   const updated = lastUpdate();
   if (updated?.due) base.updateDue = updatedText(updated);
+  const [net, api] = await Promise.all([
+    mine?.egressContainer ? network(mine.egressContainer, base.domains.map((d) => d.name), base.internetOpen === true) : undefined,
+    mine?.apiContainer ? logText(mine.apiContainer, API_LOG_LINES).then(parseApiLog) : undefined,
+  ]);
+  if (net) base.net = net;
+  if (api) base.api = api;
+  if (!mine) base.setup = await setupSteps(project, st, base.images, !!found, force);
   base.windowsSandbox = wsbInfo(ctx, project, st);
   if (base.windowsSandbox && mine) base.windowsSandbox.sessionMode = mine.wsb ?? 'None';
   return base;

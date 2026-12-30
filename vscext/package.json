@@ -2,7 +2,7 @@
   "name": "puddibox",
   "displayName": "puddibox",
   "description": "AI coding agents in isolated containers: sessions in a dock, subscription usage in the status bar",
-  "version": "0.13.1",
+  "version": "0.17.0",
   "publisher": "local",
   "license": "MIT",
   "repository": {
@@ -136,8 +136,40 @@
       },
       {
         "command": "puddibox.images",
-        "title": "Setup: overview, images, Windows tools, network and settings",
+        "title": "Open the puddibox page: now, network, image and settings",
         "category": "puddibox"
+      },
+      {
+        "command": "puddibox.review.open",
+        "title": "Review the proposed commit",
+        "category": "puddibox",
+        "icon": "$(git-pull-request)",
+        "enablement": "puddibox.review"
+      },
+      {
+        "command": "puddibox.review.commit",
+        "title": "Commit",
+        "category": "puddibox",
+        "icon": "$(check)",
+        "enablement": "puddibox.review"
+      },
+      {
+        "command": "puddibox.review.notes",
+        "title": "Send notes to the agent",
+        "category": "puddibox",
+        "icon": "$(comment-discussion)",
+        "enablement": "puddibox.review"
+      },
+      {
+        "command": "puddibox.review.addNote",
+        "title": "Add note",
+        "category": "puddibox"
+      },
+      {
+        "command": "puddibox.review.deleteNote",
+        "title": "Delete note",
+        "category": "puddibox",
+        "icon": "$(trash)"
       }
     ],
     "configuration": {
@@ -196,7 +228,7 @@
           ],
           "default": "atrament",
           "scope": "application",
-          "description": "Colours of the puddibox dock."
+          "description": "Colours of the puddibox side bar and page."
         }
       }
     },
@@ -225,16 +257,52 @@
           "when": "view == puddibox.dock",
           "group": "navigation@9"
         }
+      ],
+      "editor/title": [
+        {
+          "command": "puddibox.review.commit",
+          "when": "puddibox.review && (isInDiffEditor || activeEditor == 'multiDiffEditor')",
+          "group": "navigation@1"
+        },
+        {
+          "command": "puddibox.review.notes",
+          "when": "puddibox.review && (isInDiffEditor || activeEditor == 'multiDiffEditor')",
+          "group": "navigation@2"
+        }
+      ],
+      "comments/commentThread/context": [
+        {
+          "command": "puddibox.review.addNote",
+          "when": "commentController == puddibox.review",
+          "group": "inline"
+        }
+      ],
+      "comments/commentThread/title": [
+        {
+          "command": "puddibox.review.deleteNote",
+          "when": "commentController == puddibox.review && commentThread == puddibox",
+          "group": "navigation"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "puddibox.review.addNote",
+          "when": "false"
+        },
+        {
+          "command": "puddibox.review.deleteNote",
+          "when": "false"
+        }
       ]
     },
     "keybindings": [
       {
-        "key": "ctrl+alt+c",
+        "key": "ctrl+alt+r",
         "command": "puddibox.start",
         "when": "workspaceFolderCount > 0"
       },
       {
-        "key": "ctrl+alt+shift+c",
+        "key": "ctrl+alt+shift+r",
         "command": "puddibox.startBypass",
         "when": "workspaceFolderCount > 0"
       },

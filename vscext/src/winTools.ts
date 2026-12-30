@@ -3,7 +3,6 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import { launcherPath } from './launcher';
 import { script } from './jobs';
-import { runLauncher } from './terminal';
 import { addLocal, ensureTools, publishLocal, regular, safeChild, toolsDir, unpack } from './localTools';
 
 const validId = (id: unknown): id is string =>
@@ -153,9 +152,6 @@ export function windowsTools(post: (m: object) => void, enabled: boolean) {
       }
       case 'cancel':
         active?.cancel();
-        return;
-      case 'test':
-        await runLauncher(['-TestWindowsSandbox'], 'puddibox: Windows Sandbox test');
         return;
       case 'folder':
         ensureTools();

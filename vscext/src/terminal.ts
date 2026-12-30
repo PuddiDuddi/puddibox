@@ -31,12 +31,14 @@ export function sessionTerminal(project: string): vscode.Terminal | undefined {
   return t && t.exitStatus === undefined ? t : undefined;
 }
 
-function launch(psArgs: string[], title: string, pause: boolean, project?: string): void {
+export interface Launched { /** Set for the VS Code terminal only; a Windows Terminal window cannot be followed. */ terminal?: vscode.Terminal }
+
+function launch(psArgs: string[], title: string, pause: boolean, project?: string): Launched | undefined {
   if (useWindowsTerminal()) {
     // wt.exe reads ';' in argv as a command separator.
     if (psArgs.some((a) => a.includes(';')) || title.includes(';')) {
       void vscode.window.showErrorMessage('puddibox: paths and arguments containing ";" are not supported.');
-      return;
+      return undefined;
     }
     const child = spawn('wt.exe', ['-w', 'new', '--title', title, 'powershell.exe', ...psArgs, ...(pause ? ['-Pause'] : [])], {
       shell: false, detached: true, stdio: 'ignore', windowsHide: false,
@@ -45,18 +47,20 @@ function launch(psArgs: string[], title: string, pause: boolean, project?: strin
       void vscode.window.showErrorMessage(`puddibox: cannot start wt.exe: ${e.message}`);
     });
     child.unref();
-    return;
+    return {};
   }
-  const term = vscode.window.createTerminal({ name: title, shellPath: 'powershell.exe', shellArgs: psArgs });
+  // -Pause here too: a terminal that closes takes the error of the launcher with it.
+  const term = vscode.window.createTerminal({ name: title, shellPath: 'powershell.exe', shellArgs: [...psArgs, ...(pause ? ['-Pause'] : [])] });
   if (project) terminals.set(project.toLowerCase(), term);
   term.show();
+  return { terminal: term };
 }
 
 /** Runs claude-box.ps1 with args in a new Windows Terminal window or the VS Code terminal. */
-export async function runLauncher(args: string[], title: string, project?: string): Promise<void> {
+export async function runLauncher(args: string[], title: string, project?: string): Promise<Launched | undefined> {
   const launcher = launcherPath();
-  if (!(await ensureExists(launcher, 'launcher'))) return;
-  launch([...PS_BASE, '-File', launcher, ...args], title, true, project);
+  if (!(await ensureExists(launcher, 'launcher'))) return undefined;
+  return launch([...PS_BASE, '-File', launcher, ...args], title, true, project);
 }
 
 /** Runs another script from the puddibox folder (Build-ClaudeSandbox.ps1). It has no -Pause. */

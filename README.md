@@ -12,9 +12,9 @@ puddibox lets it work on **one project folder** and keeps it away from everythin
 
 ## One panel for everything
 
-<img src="img/dock.png" align="right" width="300" alt="The puddibox panel in VS Code: the agent asks to install a package, a live view of the app it is testing, and the list of changed files.">
+<img src="img/dock.png" align="right" width="300" alt="The puddibox panel in VS Code: the agent asks to open a domain, proposes a commit, and shows the changed files and a picture of the app it is testing.">
 
-**It asks, you click.** The agent needs a package? You see the name and the reason, and you decide.
+**It asks, you click.** The agent needs a site or a package? You see the name and the reason, and you decide: for this session, for the project, or no.
 
 **You see what it sees.** When it tests an app with a window, the picture is in the panel. You can take over the mouse.
 
@@ -22,25 +22,31 @@ puddibox lets it work on **one project folder** and keeps it away from everythin
 
 **It can test on real Windows.** Turn on Windows Sandbox and the agent gets a throwaway Windows without internet for installers and `.exe` files.
 
-**It feels like home.** The files stay in your folder and VS Code stays as it is. Press `Ctrl+Alt+C` and the agent starts.
+**It feels like home.** The files stay in your folder and VS Code stays as it is. Press `Ctrl+Alt+R` and the agent starts.
 
 <br clear="right">
 
-## All your agents in one place
+## Review it like a pull request
 
-<img src="img/overview.png" alt="The overview: three running sessions with their agent, image and start time, and the details of the current one.">
+The agent proposes a commit. You read the diff in VS Code, leave notes on lines and send them back, or click **Commit**.
+It all happens in your local Git: no GitHub needed, and nothing is pushed.
+
+<img src="img/now.png" alt="The Now tab: a proposed commit and the changed files, the difference of one file, and the running session with a blocked domain and a picture of the tested app.">
 
 ## Click together the tools it needs
 
 Python, Node.js, Go, Rust, Java, C++, .NET or any Debian package. One button updates everything, and you get a reminder after 7 days.
 
-<img src="img/images.png" alt="The Images page: languages as switches and packages as a list.">
+<img src="img/images.png" alt="The Image tab: languages as switches, packages as a list, and what every image already has.">
 
 ## Open only the sites it needs
 
-Everything is closed at the start. Templates open npm, PyPI, Cargo and others with one click.
+Everything is closed at the start. Templates open npm, PyPI, Cargo and others with one click. You see what was blocked,
+and each request to the AI service with its model, tokens and time. The log never holds your conversation.
 
-<img src="img/network.png" alt="The Network page: the domains of the project and templates for package managers, documentation and GitHub.">
+<img src="img/network.png" alt="The Network tab: blocked and allowed domains with their number of requests, the requests to the AI service, and templates for package managers, documentation and GitHub.">
+
+Web search by the AI service itself is off, because it would go around this list. You can allow it for a project.
 
 ## How it works
 
@@ -86,7 +92,7 @@ These steps stop files in a project from running on Windows by themselves.
 
 **4. Start**
 
-Restart VS Code and open a project with a Git repository. Press `Ctrl+Alt+P`, click **Store key**, then **Start**.
+Restart VS Code and open a project with a Git repository. Press `Ctrl+Alt+P`. The panel shows what is still missing. Click **Store key**, then **Start session**.
 
 - **Claude Code:** a token from `claude setup-token` (subscription) or an API key.
 - **Codex:** an API key. Codex does not ask before it runs commands.

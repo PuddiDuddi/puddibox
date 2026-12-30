@@ -1,5 +1,6 @@
 import { ChildProcess, execFile, spawn } from 'child_process';
 import * as fs from 'fs';
+import * as http from 'http';
 import * as net from 'net';
 import * as os from 'os';
 import * as path from 'path';
@@ -196,44 +197,27 @@ async function choosePort(agent: string): Promise<number | undefined> {
   return undefined;
 }
 
-export async function openPreview(s: SessionInfo, watcher: SessionWatcher): Promise<void> {
+/** Waits until the server answers through the forwarder; a browser that is early shows an error page. */
+export async function waitForServer(port: number, tries = 20): Promise<boolean> {
+  for (let i = 0; i < tries; i++) {
+    const ok = await new Promise<boolean>((resolve) => {
+      const req = http.get({ host: '127.0.0.1', port, path: '/', timeout: 1000 }, (res) => { res.destroy(); resolve(true); });
+      req.on('timeout', () => req.destroy());
+      req.on('error', () => resolve(false));
+      req.on('close', () => resolve(false));
+    });
+    if (ok) return true;
+    await new Promise((ok2) => setTimeout(ok2, 250));
+  }
+  return false;
+}
+
+/** Opens (again) the isolated browser on a server of the session; `wanted` is the port that was clicked. */
+export async function openPreview(s: SessionInfo, watcher: SessionWatcher, wanted?: number): Promise<void> {
   if (busy) return;
   busy = true;
   try {
-    const browser = await findBrowser();
-    if (!browser) throw new Error('Edge, Chrome or Brave is needed for the preview');
-    if (await policyOverrides(browser.policy)) throw new Error('a group policy sets the proxy or profile of the browser, so the preview cannot be isolated');
-    const port = await choosePort(s.agentContainer);
-    if (!port) return;
-    await closePreview();
-    const host = await freePort();
-    const container = `claude-preview-${s.id}`;
-    await runWslc(['container', 'stop', '-t', '1', container]);
-    await runWslc(['container', 'rm', container]);
-    // The egress image is Alpine and always present; only its busybox nc runs here.
-    const run = await runWslc(['run', '-d', '--rm', '--name', container, '--label', `puddibox.id=${s.id}`, '--label', 'puddibox.role=preview',
-      '--cap-drop', 'ALL', '-p', `127.0.0.1:${host}:8000`, '--entrypoint', 'nc', 'claude-egress-proxy:local',
-      '-lk', '-p', '8000', '-e', 'nc', s.agentContainer, String(port)], { timeoutMs: 30000 });
-    const join = run.code === 0 ? await runWslc(['network', 'connect', `claude-int-${s.id}`, container]) : run;
-    if (join.code !== 0) {
-      await runWslc(['container', 'stop', '-t', '1', container]);
-      throw new Error((join.stderr || join.stdout).trim().slice(0, 300));
-    }
-    const profile = fs.mkdtempSync(path.join(os.tmpdir(), PROFILE_PREFIX));
-    const child = spawn(browser.exe, [...browserArgs(host, profile), 'about:blank'], { shell: false, stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] });
-    const p: Preview = { id: s.id, port, container, browser: child, profile };
-    current = p;
-    child.on('exit', () => { void cleanUp(p); });
-    try {
-      await guard(child, `http://127.0.0.1:${host}/`);
-    } catch (e) {
-      await cleanUp(p);
-      throw e;
-    }
-    // The session can end while the preview starts; its end was then reported too early to see p.
-    await watcher.refresh();
-    if (!watcher.sessions.some((x) => x.running && x.id === s.id)) await closePreview();
-    changed();
+    await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: 'puddibox: opening the browser…' }, () => show(s, watcher, wanted));
   } catch (e) {
     void vscode.window.showErrorMessage(`puddibox: no preview: ${e instanceof Error ? e.message : String(e)}`);
   } finally {
@@ -241,13 +225,62 @@ export async function openPreview(s: SessionInfo, watcher: SessionWatcher): Prom
   }
 }
 
-const cleaned = new WeakSet<Preview>();
+async function show(s: SessionInfo, watcher: SessionWatcher, wanted?: number): Promise<void> {
+  const browser = await findBrowser();
+  if (!browser) throw new Error('Edge, Chrome or Brave is needed for the preview');
+  if (await policyOverrides(browser.policy)) throw new Error('a group policy sets the proxy or profile of the browser, so the preview cannot be isolated');
+  if (wanted !== undefined && !(await readServers(s.agentContainer)).open.includes(wanted)) {
+    throw new Error(`no server listens on port ${wanted} of the sandbox any more`);
+  }
+  const port = wanted ?? await choosePort(s.agentContainer);
+  if (!port) return;
+  await closePreview();
+  // A browser window closed just before still has its forwarder, under the same name.
+  await cleaning;
+  const host = await freePort();
+  const container = `claude-preview-${s.id}`;
+  await runWslc(['container', 'stop', '-t', '1', container]);
+  await runWslc(['container', 'rm', container]);
+  // The egress image is Alpine and always present; only its busybox nc runs here.
+  const run = await runWslc(['run', '-d', '--rm', '--name', container, '--label', `puddibox.id=${s.id}`, '--label', 'puddibox.role=preview',
+    '--cap-drop', 'ALL', '-p', `127.0.0.1:${host}:8000`, '--entrypoint', 'nc', 'claude-egress-proxy:local',
+    '-lk', '-p', '8000', '-e', 'nc', s.agentContainer, String(port)], { timeoutMs: 30000 });
+  const join = run.code === 0 ? await runWslc(['network', 'connect', `claude-int-${s.id}`, container]) : run;
+  if (join.code !== 0) {
+    await runWslc(['container', 'stop', '-t', '1', container]);
+    throw new Error((join.stderr || join.stdout).trim().slice(0, 300));
+  }
+  await waitForServer(host);
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), PROFILE_PREFIX));
+  const child = spawn(browser.exe, [...browserArgs(host, profile), 'about:blank'], { shell: false, stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] });
+  const p: Preview = { id: s.id, port, container, browser: child, profile };
+  current = p;
+  child.on('exit', () => { void cleanUp(p); });
+  try {
+    await guard(child, `http://127.0.0.1:${host}/`);
+  } catch (e) {
+    await cleanUp(p);
+    throw e;
+  }
+  // The session can end while the preview starts; its end was then reported too early to see p.
+  await watcher.refresh();
+  if (!watcher.sessions.some((x) => x.running && x.id === s.id)) await closePreview();
+  changed();
+}
 
-async function cleanUp(p: Preview): Promise<void> {
-  if (cleaned.has(p)) return;
+const cleaned = new WeakSet<Preview>();
+let cleaning: Promise<void> = Promise.resolve();
+
+function cleanUp(p: Preview): Promise<void> {
+  if (cleaned.has(p)) return cleaning;
   cleaned.add(p);
   if (current === p) current = undefined;
   changed();
+  cleaning = remove(p);
+  return cleaning;
+}
+
+async function remove(p: Preview): Promise<void> {
   await runWslc(['container', 'stop', '-t', '1', p.container]);
   try {
     // The browser processes release the files a moment after the exit.

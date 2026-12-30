@@ -11,6 +11,13 @@ case "$1" in
     rm -rf /home/claude/.claude/backups /home/claude/.claude/.claude.json
     ;;
   start)
+    # The web search of Claude runs at Anthropic, and the API proxy blocks it unless the user
+    # allowed web tools. Managed settings take the tool away, so the agent does not try.
+    # (WebFetch runs in the container and follows the allowlist.)
+    if [ "${PUDDIBOX_WEB_TOOLS:-0}" != 1 ]; then
+      mkdir -p /etc/claude-code
+      echo '{"permissions":{"deny":["WebSearch"]}}' > /etc/claude-code/managed-settings.json
+    fi
     # Mark onboarding as done. It tests the connection to api.anthropic.com directly, which is
     # closed, and then asks for a login although a token is set. Runs as claude, because the agent
     # controls this volume and could plant a link there for root to follow.

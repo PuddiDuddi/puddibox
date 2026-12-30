@@ -152,5 +152,6 @@ export function settingsPage(ctx: vscode.ExtensionContext, post: (m: object) => 
         return send();
     }
   }
-  return { handle };
+  const keyChanged = (stored: boolean) => send({ ok: true, text: stored ? 'Key stored.' : 'Key removed.' });
+  return { handle, keyChanged };
 }

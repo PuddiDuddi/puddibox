@@ -2,6 +2,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { dataDir } from './home';
+import { DOMAIN_RE } from './domains';
 
 // Extra egress domains per project: %USERPROFILE%\puddibox\allowlist\<id>.txt, one per line.
 // Outside the project, so the agent cannot write it. The launcher gets them as -AllowDomain.
@@ -9,8 +10,12 @@ const DIR = path.join(dataDir, 'allowlist');
 // Up to 0.4.1 the list was in globalState; it is read until the file exists.
 const OLD_KEY = 'puddibox.allowlist';
 
-/** Same rule as the egress proxy: a host name or ".suffix", no IP, no port, no scheme. */
-export const DOMAIN_RE = /^\.?(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
+const listeners = new Set<() => void>();
+/** Fires after the page or a dock button saved a list. */
+export function onDomainsSaved(fn: () => void): { dispose(): void } {
+  listeners.add(fn);
+  return { dispose: () => void listeners.delete(fn) };
+}
 
 interface Line { text: string; line: number; start: number; ok: boolean }
 
@@ -85,6 +90,7 @@ export function saveDomains(ctx: vscode.ExtensionContext, projectPath: string, i
   const tmp = `${file}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, mergeDomains(text, domains));
   fs.renameSync(tmp, file);
+  for (const fn of listeners) fn();
 }
 
 /** Opens the list in an editor. The first time it creates the file with the domains set so far. */

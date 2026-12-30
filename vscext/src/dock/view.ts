@@ -5,9 +5,12 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import { listAgentImages } from '../agentImage';
 import { useImage } from '../useImage';
-import { openChanges, watchChanges } from '../gitChanges';
+import { openChanges, readDiff, undoChange, watchChanges } from '../gitChanges';
+import { getExtraDomains, saveDomains } from '../allowlist';
+import { sessionDomains, setSessionDomains } from '../sessionDomains';
 import { currentProjectPath, getProjectStatus, onDidRefreshStatus } from '../launcher';
 import { SessionWatcher } from '../types';
+import { REVIEW_ACTIONS, ReviewAction, act as reviewAct, registerReview } from '../review';
 import { runWslc } from '../wslc';
 import { markChecked } from '../reviewState';
 import { runLauncher, sessionTerminal } from '../terminal';
@@ -30,14 +33,16 @@ const VOLUME_LOSS: Record<VolumeKind, string> = {
  * against the current state, never used as a command name, path or shell text.
  */
 type Action =
-  | 'start' | 'startBypass' | 'shell' | 'stop' | 'stopOther' | 'openOther' | 'rename' | 'setProvider' | 'refresh' | 'showTerminal'
-  | 'setToken' | 'removeToken' | 'rebuildImages' | 'updateImages' | 'editAllowlist' | 'editImage' | 'newImage' | 'preview' | 'removeVolume'
+  | 'start' | 'startBypass' | 'continue' | 'resume' | 'diff' | 'undo' | 'allowDomain' | 'closeDomain' | 'look' | 'shell' | 'stop' | 'stopOther' | 'openOther' | 'rename' | 'setProvider' | 'refresh' | 'showTerminal'
+  | 'setToken' | 'removeToken' | 'rebuildImages' | 'updateImages' | 'editAllowlist' | 'editImage' | 'newImage' | 'preview' | 'openBrowser' | 'removeVolume'
   | 'alertShow' | 'alertDelete' | 'alertOk' | 'reviewChanges' | 'openChange' | 'openScm' | 'openSettings' | 'setWsbMode' | 'setAgentImage' | 'setInternet' | 'openWsbLog' | 'testWsb';
 
 const SIMPLE: Partial<Record<Action, string>> = {
   start: 'puddibox.start',
   startBypass: 'puddibox.startBypass',
   shell: 'puddibox.shell',
+  continue: 'puddibox.continue',
+  resume: 'puddibox.resume',
   stop: 'puddibox.stop',
   refresh: 'puddibox.refresh',
   setToken: 'puddibox.setToken',
@@ -52,19 +57,29 @@ const SIMPLE: Partial<Record<Action, string>> = {
 };
 
 let view: vscode.WebviewView | undefined;
-/** Where the dock is shown: the side bar, and the Overview page of the full tab. */
-export interface Screen { visible: boolean; post: (m: object) => void }
+/** Where the state is shown: the side bar, and the puddibox page of a project. */
+export interface Screen {
+  visible: boolean;
+  post: (m: object) => void;
+  /** Set for the puddibox page. */
+  page?: { project: string };
+}
 const screens = new Set<Screen>();
 const visibleScreens = (): Screen[] => [...screens].filter((s) => s.visible);
-let onDockMessage: (msg: unknown) => Promise<void> = async () => {};
+let onDockMessage: (msg: unknown, reply?: (m: object) => void) => Promise<void> = async () => {};
 
 /** Adds a screen; returns the function that removes it. */
 export function addScreen(s: Screen): () => void {
   screens.add(s);
   return () => screens.delete(s);
 }
-export function dockMessage(msg: unknown): Promise<void> {
-  return onDockMessage(msg);
+/** A message of the page; `reply` answers that screen only. */
+export function dockMessage(msg: unknown, reply?: (m: object) => void): Promise<void> {
+  return onDockMessage(msg, reply);
+}
+
+export function anyScreenVisible(): boolean {
+  return visibleScreens().length > 0;
 }
 let pushFn: (force: boolean) => void = () => {};
 
@@ -79,13 +94,19 @@ export function refreshDock(force = false): void {
 
 export function registerDock(ctx: vscode.ExtensionContext, watcher: SessionWatcher): void {
   const post=(m:object)=>{for(const s of visibleScreens())s.post(m)};const rt=runtime(ctx,watcher,{visible:()=>visibleScreens().length>0,post});let seq=0;
+  let sessionShown = false;
 
   async function push(force: boolean): Promise<void> {
     if (!visibleScreens().length) return;
     const my = ++seq;
     try {
       const state = await buildDockState(ctx, watcher, force);
-      if (my === seq) post({ type: 'state', state });
+      const shown = visibleScreens();
+      state.sidebar = isDockVisible();
+      state.wide = shown.some((s) => !!s.page && s.page.project === (state.project?.path ?? ''));
+      if (my !== seq) return;
+      sessionShown = !!state.session;
+      post({ type: 'state', state });
     } catch (e) {
       if (my === seq) {
         post({ type: 'state', state: { problem: { title: 'Dock failed', detail: String(e), settings: false }, sessions: [], volumes: [], domains: [], images: null } });
@@ -94,18 +115,19 @@ export function registerDock(ctx: vscode.ExtensionContext, watcher: SessionWatch
   }
   pushFn = (force) => { void push(force); };
 
-  async function onMessage(msg: unknown): Promise<void> {
+  async function onMessage(msg: unknown, reply?: (m: object) => void): Promise<void> {
     if (!msg || typeof msg !== 'object') return;
     const m = msg as { type?: unknown; action?: unknown; arg?: unknown };
     if (m.type === 'ready') {rt.ready(); await push(false); return; }
     if (m.type !== 'action' || typeof m.action !== 'string') return;
     const action = m.action as Action;
     const arg = typeof m.arg === 'string' ? m.arg.slice(0, 2048) : undefined;
-    if(m.action==='setup'||m.action==='images'||m.action==='createImage'||m.action==='winTools'){await vscode.commands.executeCommand('puddibox.images',m.action);return}
+    if(m.action==='setup'||m.action==='images'||m.action==='createImage'||m.action==='winTools'||m.action==='network'||m.action==='settings'){await vscode.commands.executeCommand('puddibox.images',m.action);return}
  if(m.action==='policy'&&arg&&['Ask','Always','Off'].includes(arg)){
  const project=currentProjectPath();if(project&&(await getProjectStatus(project))?.features?.includes('windowsSandboxAsk')){
  await ctx.globalState.update('puddibox.access:'+project.toLowerCase(),arg);await push(false)}
  return}
+ if (REVIEW_ACTIONS.includes(m.action)) { if (arg) await reviewAct(m.action as ReviewAction, arg); return; }
  const simple = Object.hasOwn(SIMPLE,action)?SIMPLE[action]:undefined;
     if (simple) {
       await vscode.commands.executeCommand(simple);
@@ -113,6 +135,37 @@ export function registerDock(ctx: vscode.ExtensionContext, watcher: SessionWatch
       return;
     }
     switch (action) {
+      case 'diff': {
+        const project = currentProjectPath();
+        if (!project || !arg || !reply) return;
+        const alert = findAlert(arg)?.change;
+        const diff = await readDiff(project, arg, alert === 'added' ? 'added' : alert ? 'changed' : undefined);
+        reply({ type: 'diff', path: arg, diff: diff ?? { status: 'missing', note: 'This file has no changes any more.', lines: [], more: 0 } });
+        return;
+      }
+      case 'undo': {
+        const project = currentProjectPath();
+        if (project && arg && (await undoChange(project, arg))) await push(true);
+        return;
+      }
+      case 'allowDomain':
+        if (arg) await allowDomain(arg);
+        return;
+      case 'closeDomain': {
+        // Ends the access that was given for this session only.
+        const project = currentProjectPath();
+        const st = project ? await getProjectStatus(project) : null;
+        const s = st && watcher.sessions.find((x) => x.running && x.agentContainer === st.containers.agent);
+        if (!s || !arg || !sessionDomains(s).includes(arg)) return;
+        await setSessionDomains(s, sessionDomains(s).filter((d) => d !== arg));
+        const r = await vscode.commands.executeCommand<{ ok: boolean; text: string }>('puddibox.applyAllowlist', s.id);
+        if (r && !r.ok) void vscode.window.showErrorMessage(`puddibox: ${r.text}`);
+        await push(false);
+        return;
+      }
+      case 'look':
+        await vscode.commands.executeCommand('puddibox.images', { select: arg });
+        return;
       case 'stopOther': {
         const s = watcher.sessions.find((x) => x.running && x.agentContainer === arg);
         if (s) await vscode.commands.executeCommand('puddibox.stop', s);
@@ -140,6 +193,9 @@ export function registerDock(ctx: vscode.ExtensionContext, watcher: SessionWatch
         await push(false);
         return;
       }
+      case 'openBrowser':
+        if (arg && /^\d{1,5}$/.test(arg)) await vscode.commands.executeCommand('puddibox.openBrowser', Number(arg));
+        return;
       case 'removeVolume':
         if (arg && (VOLUME_KINDS as readonly string[]).includes(arg)) await removeVolume(arg as VolumeKind, watcher);
         return;
@@ -216,7 +272,33 @@ export function registerDock(ctx: vscode.ExtensionContext, watcher: SessionWatch
     }
   }
 
+  /** Only a host that the proxy of the running session really denied, after a question. */
+  async function allowDomain(domain: string): Promise<void> {
+    const project = currentProjectPath();
+    if (!project) return;
+    const denied = async () => (await buildDockState(ctx, watcher)).net?.blocked.some((b) => b.domain === domain);
+    if (!(await denied())) return;
+    const ok = await vscode.window.showWarningMessage(
+      `Allow this project to reach ${domain}?`,
+      { modal: true, detail: 'The agent asked for this name. It can also send data there. The entry stays for the next sessions, until you remove it.' },
+      'Allow',
+    );
+    if (ok !== 'Allow' || project !== currentProjectPath()) return;
+    const st = await getProjectStatus(project);
+    if (!st || !(await denied())) return;
+    const before = getExtraDomains(ctx, project, st.id);
+    saveDomains(ctx, project, st.id, before, [...before, domain]);
+    const r = await vscode.commands.executeCommand<{ ok: boolean; text: string }>('puddibox.applyAllowlist', st.id);
+    if (r && !r.ok) void vscode.window.showErrorMessage(`puddibox: ${r.text}`);
+    await push(false);
+  }
+
   onDockMessage = onMessage;
+  // The proxy log has no events; read it again while a session of this project is shown.
+  const logTimer = setInterval(() => {
+    if (sessionShown && visibleScreens().length) void push(false);
+  }, 5000);
+  registerReview(ctx, () => { void push(false); });
   watchChanges(ctx, () => { void push(false); });
 
   const provider: vscode.WebviewViewProvider = {
@@ -227,15 +309,15 @@ export function registerDock(ctx: vscode.ExtensionContext, watcher: SessionWatch
       v.webview.options = { enableScripts: true, enableCommandUris: false, localResourceRoots: [media] };
       v.webview.html = html(v.webview, media, String(ctx.extension.packageJSON.version));
       v.webview.onDidReceiveMessage((msg) => { void onMessage(msg).catch((e) => vscode.window.showErrorMessage(`puddibox: ${String(e)}`)); });
-      v.onDidChangeVisibility(() => { if(v.visible){rt.ready();void push(false)} });
-      v.onDidDispose(() => { remove(); if (view === v) view = undefined; });
+      v.onDidChangeVisibility(() => { if(v.visible)rt.ready(); void push(false) });
+      v.onDidDispose(() => { remove(); if (view === v) view = undefined; void push(false); });
     },
   };
 
   const recheck: NodeJS.Timeout[] = [];
   ctx.subscriptions.push(
     vscode.window.registerWebviewViewProvider(DOCK_VIEW_ID, provider, { webviewOptions: { retainContextWhenHidden: false } }),
-    { dispose: () => { pushFn = () => {}; recheck.forEach(clearTimeout); } },
+    { dispose: () => { pushFn = () => {}; recheck.forEach(clearTimeout); clearInterval(logTimer); } },
     watcher.onDidChange(() => {
       // After a session ends the launcher still runs the review; read the status again a few times.
       recheck.forEach(clearTimeout);
@@ -264,6 +346,8 @@ function html(webview: vscode.Webview, media: vscode.Uri, version: string): stri
   const query = `v=${encodeURIComponent(version)}`;
   const css = webview.asWebviewUri(vscode.Uri.joinPath(media, 'dock.css')).with({ query });
   const js = webview.asWebviewUri(vscode.Uri.joinPath(media, 'dock.js')).with({ query });
+  const base = webview.asWebviewUri(vscode.Uri.joinPath(media, 'base.css')).with({ query });
+  const shared = webview.asWebviewUri(vscode.Uri.joinPath(media, 'shared.js')).with({ query });
   // No inline script or style, no remote content: everything the dock shows is text from the state.
   const csp = [
     "default-src 'none'",
@@ -278,10 +362,12 @@ function html(webview: vscode.Webview, media: vscode.Uri, version: string): stri
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="${csp}">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="${base}">
 <link rel="stylesheet" href="${css}">
 </head>
 <body>
 <main id="root" aria-live="polite"></main>
+<script nonce="${nonce}" src="${shared}"></script>
 <script nonce="${nonce}" src="${js}"></script>
 </body>
 </html>`;

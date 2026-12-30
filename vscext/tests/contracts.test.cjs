@@ -170,7 +170,7 @@ test('every agent file is complete, and its key formats do not mix', () => {
   assert.deepEqual(fits(key), []);
   for (const p of all) {
     assert.ok(fs.existsSync(path.join(dir, p.id + '.sh')), p.id);
-    assert.ok(p.paths.every((x) => /^(\/[a-z0-9]+)+$/.test(x)) && /^\.[a-z]+$/.test(p.projectDir) && typeof p.asks === 'boolean', p.id);
+    assert.ok(p.paths.every((x) => /^(\/[a-z0-9_]+)+$/.test(x)) && /^\.[a-z]+$/.test(p.projectDir) && typeof p.asks === 'boolean', p.id);
     // The placeholder must never look like a key that could be stored.
     for (const c of p.credentials) assert.ok(c.placeholder.includes('placeholder'));
   }
@@ -209,10 +209,4 @@ test('network templates hold valid domains and never an agent API', () => {
       assert.ok(!hosts.some((h) => d === h || d.endsWith('.' + h)), d);
     }
   }
-});
-test('the dock shows a template with many domains as one line', () => {
-  const { NET_TEMPLATES, domainLines } = require('../out/netTemplates');
-  const github = NET_TEMPLATES.find((t) => t.id === 'github').domains;
-  assert.deepEqual(domainLines(['a.org', ...github, 'pypi.org']).map((l) => l.name), [`GitHub (${github.length})`, 'a.org', 'pypi.org']);
-  assert.deepEqual(domainLines(github.slice(1)).map((l) => l.name), github.slice(1));
 });

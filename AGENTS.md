@@ -20,8 +20,8 @@ Parts:
 | Extra images | `agent/images/<name>/Dockerfile` | tools for some projects; built between the base and final stage |
 | Agents | `agent/providers/<id>.json` + `<id>.sh` | API host, allowed paths, key formats, install and start |
 | Egress proxy | `proxy/` | Squid; HTTPS to the domains of the allowlist only |
-| API proxy | `api-proxy/api_proxy.py` | holds the real key, forwards only the model paths |
-| VS Code extension | `vscext/` | dock, Setup tab (Overview, Images, Windows tools, Network, Settings), status bar |
+| API proxy | `api-proxy/api_proxy.py` | holds the real key, forwards only the model paths, blocks provider web tools, logs each request without its text |
+| VS Code extension | `vscext/` | side bar, the puddibox page (Now, Network, Image, Settings with Windows tools), status bar |
 
 ## How a session works
 
@@ -47,10 +47,16 @@ Parts:
 - The agent has no direct internet, no external DNS, and no way to the host, the local network or bare IP addresses.
 - API hosts of all known agents, and their subdomains, are refused in the allowlist and stay closed with open internet.
 - The API proxy always replaces the authentication headers, so a request with a foreign key cannot leave through it.
+- The API proxy passes only exact paths and listed query parameters. Unless the user allowed web tools for the project,
+  it blocks everything that the provider would run or fetch itself (web search and fetch, remote MCP, URL sources,
+  code execution): Squid never sees that traffic. Unknown tool types are blocked too.
 - There is no `/login`. Its credentials would lie where the agent can read them.
 - The default allowlist is empty. Language kits add their package registries to one project.
+- `ask-domain` only asks. The answer comes from a click of the user; API hosts of agents and `.suffix` entries are refused.
 - An allowed domain is also a way out for data. `github.com`, for example, accepts pushes to any account.
 - The extension takes no configuration from the workspace. Its settings have the scope `application`.
+- A commit is made only after a click of the user, by the extension, without git hooks. It holds
+  exactly the files that were reviewed; if one changed since, the user is asked. Nothing is pushed.
 - Text from the agent never becomes a host shell command. Only the launcher talks to `wsb.exe`.
 
 ## Install
@@ -95,7 +101,8 @@ the key in a chat.
 
 ```powershell
 claude-box.ps1 -Path D:\proj\foo             # start a session; the default is the current folder
-claude-box.ps1 -Shell                        # bash in the same sandbox, works without a key
+claude-box.ps1 -Shell                        # bash in the sandbox, works without a key; during a session joins it
+claude-box.ps1 -SetWebTools on               # web tools of the API provider for this project, from the next session
 claude-box.ps1 -Bypass                       # the agent does not ask before commands
 claude-box.ps1 -Continue                     # the last conversation; -Resume lets the user choose one
 claude-box.ps1 -Provider codex               # another agent for this start
@@ -119,13 +126,17 @@ Do not run two builds at the same time.
 ## If you run inside puddibox
 
 - You are user `claude` in `/workspace` and cannot become root.
-- You cannot commit or push. Leave the changes; the user reviews them in VS Code.
-- Only allowed domains work. If one is missing, name it and ask the user to add it in **Setup > Network**.
+- You cannot commit or push, because `.git` is read-only. Propose a commit when a piece of work is done:
+  `ask-commit --title "<one line>" --body "<what and why>" [<file or folder>...]`. The user reviews it as a diff in VS Code.
+  The command prints the answer: committed, or notes to work on. `ask-commit --wait` waits again.
+- Only allowed domains work. If one is missing: `ask-domain --reason "<why>" <host name>...`. It waits for the user, up to 4 minutes.
+  The user opens it for the session or for the project. Exact host names only; the user adds a `.suffix` in the **Network** tab.
 - A Debian package is missing: `ask-install --reason "<why>" <package>`. It waits for the user, up to 4 minutes.
-  The package is gone after the session. A language belongs in an image (**Setup > Images**).
+  The package is gone after the session. A language belongs in an image (the **Image** tab).
 - GUI tests: `gui-run <command>` starts it on a virtual X11 display, `gui-shot [label]` takes a screenshot, `xdotool`
   clicks and types. Browsers and Electron need `--no-sandbox`.
-- A web server must listen on `0.0.0.0`. The user opens it with **Open preview** in the dock.
+- Web search of your API provider is off unless the user allowed web tools for the project (`-SetWebTools on`).
+- A web server must listen on `0.0.0.0`. The user opens it with **Open in browser** in the dock.
 - `winrun` works only if the user turned on Windows Sandbox.
 
 ## Windows Sandbox
@@ -140,7 +151,7 @@ winrun --reason "run the Windows tests" --cwd tests --timeout 900 -- "python -m 
 - `cmd.exe` in a disposable VM without network runs the command. Exit code 125 means that the launcher refused or failed.
 - The project is copied to `C:\work` before each command; `--no-sync` uses the last copy.
 - `C:\out` is `/run/wsb-out` in the container (read-only). Files in `/run/winq/files` appear in `C:\files`.
-- `C:\tools` is `%USERPROFILE%\puddibox\wintools`: tools from winget (**Setup > Windows tools**) or own files.
+- `C:\tools` is `%USERPROFILE%\puddibox\wintools`: tools from winget (**Settings > Windows tools**) or own files.
 - One VM per PC. A second project gets an error.
 
 ## Data on the host
@@ -152,6 +163,7 @@ Everything is in `%USERPROFILE%\puddibox`. `dataDir` in `settings.json` moves th
 | `settings.json` | agent choice, agents in the images, data folder |
 | `allowlist\<id>.txt` | extra domains of a project, one per line; saving applies them to the running session |
 | `state\<id>.last-review.json` | last report after a session |
+| `state\<id>.webtools.json` | provider web tools allowed for the project |
 | `state\images\` | what is in each image, time of the last full update |
 | `wintools\` | tools for Windows Sandbox |
 
@@ -170,9 +182,12 @@ npm run package      # makes the .vsix
 - After a change in `agent/`, `proxy/` or `api-proxy/`, rebuild the images.
 - `node tests/webviews.cjs` (in `vscext`) writes test pages to `tests/*.tmp.html`. Open them in a browser: the title is
   `PASS`, or the page shows an error.
+- Tests of the API proxy, `ask-commit` and the agent definitions: `python3 -m unittest discover -s tests` in the repository root.
 - PowerShell files must work in Windows PowerShell 5.1. Variable names there ignore case.
 - Features must fit any language and GUI toolkit, not one stack.
-- **New agent:** add `<id>.json` and `<id>.sh` in `agent/providers`. The agent must accept its own API base URL.
+- **New agent:** add `<id>.json` and `<id>.sh` in `agent/providers`. The agent must accept its own API base URL. Its variables go in
+  `env`, its settings folder in `configDir` (one volume per project). List exact API paths and query parameters; each path
+  needs a body format in `BODY_FORMATS` of `api_proxy.py`, or the proxy does not start. `tests/test_providers.py` checks the fields.
 - **New language kit:** `vscext/src/kits.ts`. A kit writes plain Dockerfile lines and names its registries.
 - **New network template:** `vscext/src/netTemplates.ts`. Never an API host of an agent.
 - **New image:** a `Dockerfile` with only tools, without `USER` or `ENTRYPOINT`. It starts with `ARG BASE_IMAGE` and
@@ -188,4 +203,4 @@ npm run package      # makes the .vsix
 | `egress: FAIL, reachable from the sandbox` | set `hostLoopback: none` in `wslc settings` |
 | other `egress: FAIL` or `sandbox: FAIL` | the isolation is not complete. Do not work around it |
 | `Catastrophic failure` from wslc | often two starts in the same second. Wait and start again |
-| downloads fail in the session | the domain is not in the allowlist |
+| downloads fail in the session | the domain is not in the allowlist; run `ask-domain` |

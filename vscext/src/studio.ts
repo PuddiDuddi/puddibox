@@ -21,9 +21,10 @@ import { KITS, kitDomains } from './kits';
 import { NET_TEMPLATES } from './netTemplates';
 import { Contents, readContents } from './contents';
 import { checkPackages, loadPackages, searchPackages } from './packages';
-import { useImage } from './useImage';
+import { imageDomains, useImage } from './useImage';
 import { buildLock, script } from './jobs';
-import { getExtraDomains, openAllowlist, saveDomains } from './allowlist';
+import { onKeyChange } from './keys';
+import { getExtraDomains, onDomainsSaved, openAllowlist, saveDomains } from './allowlist';
 import { agentName } from './provider';
 import { lastUpdate, updatedText } from './updates';
 import { isInternetOpen } from './internet';
@@ -33,15 +34,27 @@ import { settingsPage } from './settings';
 import { invalidateImages, listImages } from './dock/data';
 import { regular } from './localTools';
 
-/** The page that a click in the dock asks for. The arrow in its header opens the overview. */
-const pageOf = (arg: unknown): string =>
-  arg === 'winTools' ? 'windows' : arg === 'network' || arg === 'settings' ? arg : arg === 'setup' ? 'overview' : 'images';
+const label = (n: string): string => (n === 'local' ? 'Standard' : n);
+
+/** The tab that a click asks for. Windows tools is a part of Settings. */
+const pageOf = (arg: unknown): string => {
+  if (arg === 'winTools') return 'windows';
+  if (arg === 'settings') return 'settings';
+  if (arg === 'network') return 'network';
+  if (arg === 'setup' || (typeof arg === 'object' && arg && 'select' in arg)) return 'now';
+  return 'image';
+};
+/** A file that the "Now" tab should show. */
+const selectOf = (arg: unknown): string | undefined => {
+  const v = (arg as { select?: unknown } | undefined)?.select;
+  return typeof v === 'string' ? v : undefined;
+};
 
 export function registerStudio(ctx: vscode.ExtensionContext, watcher: SessionWatcher) {
   let opened: { project: string; show: (arg: any) => void; dispose: () => void } | undefined;
   let build: ReturnType<typeof script> | undefined;
   const status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 9);
-  status.command = 'puddibox.images';
+  status.command = { command: 'puddibox.images', arguments: ['images'], title: 'Show the build' };
   ctx.subscriptions.push(
     status,
     {
@@ -50,7 +63,7 @@ export function registerStudio(ctx: vscode.ExtensionContext, watcher: SessionWat
         opened?.dispose();
       },
     },
-    vscode.commands.registerCommand('puddibox.images', async (arg = 'images') => {
+    vscode.commands.registerCommand('puddibox.images', async (arg = 'setup') => {
       try {
         // Without a project images can still be edited and built; only choosing one needs a project.
         const project = currentProjectPath() || '';
@@ -59,13 +72,13 @@ export function registerStudio(ctx: vscode.ExtensionContext, watcher: SessionWat
           return;
         }
         if (opened) {
-          vscode.window.showInformationMessage('Close the Setup tab of the other project first.');
+          vscode.window.showInformationMessage('Close the puddibox tab of the other project first.');
           return;
         }
         const launcher = launcherPath();
         const st = await getProjectStatus(project || os.homedir());
         if (opened) return;
-        const p = panel(ctx, 'images', 'puddibox · Setup', '<main id="studio"></main>', 'studio');
+        const p = panel(ctx, 'images', 'puddibox', '<main id="studio"></main>', 'studio');
         let closed = false,
           initial = arg,
           selected = getAgentImage(ctx, project),
@@ -78,6 +91,8 @@ export function registerStudio(ctx: vscode.ExtensionContext, watcher: SessionWat
         let pending = false,
           hadDock = false,
           expandedGroup = false;
+        /** Images made here that were never built: their first build selects them for the project. */
+        const created = new Set<string>();
         const post = (m: object) => {
           if (!closed) void p.webview.postMessage(m);
         };
@@ -85,19 +100,43 @@ export function registerStudio(ctx: vscode.ExtensionContext, watcher: SessionWat
         const running = () => !!watcher.sessions.find((s) => s.running && s.id === st?.id);
         let built: Map<string, string> | null = null;
         const settings = settingsPage(ctx, post, watcher);
-        async function network(saved?: { ok: boolean; text: string }) {
+        async function network(saved?: { ok: boolean; text: string }, webNote?: { ok: boolean; text: string }) {
           if (!project || !st) return post({ type: 'network', failed: !!project });
           const session = watcher.sessions.find((s) => s.running && s.id === st.id);
           const internet = session ? await isInternetOpen(session) : undefined;
+          const now = st.features?.includes('webTools') ? await getProjectStatus(project) : null;
           post({
             type: 'network',
             project: path.basename(project),
+            id: st.id,
             domains: getExtraDomains(ctx, project, st.id),
             templates: NET_TEMPLATES,
             running: !!session,
             internet,
             saved,
+            webTools: now?.features?.includes('webTools') ? now.webTools === true : undefined,
+            webNote,
+            kits: kitsFor(),
           });
+        }
+        /** Domains that a kit of the project's image brought, with the name of the kit. */
+        function kitsFor(): Record<string, string> {
+          const wanted = imageDomains(getAgentImage(ctx, project));
+          return Object.fromEntries(wanted.map((d) => [d, KITS.find((k) => k.domains.includes(d))?.name ?? '']));
+        }
+        async function setWebTools(on: boolean) {
+          if (!st?.features?.includes('webTools')) return;
+          const lines: string[] = [];
+          let code = 1;
+          try {
+            code = await script(launcherPath(), ['-Path', project, '-SetWebTools', on ? 'on' : 'off'], (l) => lines.push(l.slice(-500)), 30000).done;
+          } catch (e) {
+            lines.push(String(e));
+          }
+          await getProjectStatus(project, true);
+          return network(undefined, code
+            ? { ok: false, text: 'Not changed: ' + (lines.find((l) => l.trim()) ?? 'the launcher failed') }
+            : { ok: true, text: running() ? 'Saved. Applies from the next session.' : 'Saved.' });
         }
         const names = () => listAgentImages().map((i) => i.name);
         function read(n: string) {
@@ -161,6 +200,7 @@ export function registerStudio(ctx: vscode.ExtensionContext, watcher: SessionWat
           if (duplicate && original !== undefined) {
             fs.mkdirSync(path.dirname(dockerfile(n)));
             fs.writeFileSync(dockerfile(n), original, { flag: 'wx' });
+            created.add(n);
             load(n);
             refreshDock();
             return;
@@ -197,6 +237,7 @@ export function registerStudio(ctx: vscode.ExtensionContext, watcher: SessionWat
           const tmp = target + '.' + randomUUID();
           fs.writeFileSync(tmp, next, { flag: 'wx' });
           fs.renameSync(tmp, target);
+          if (creating) created.add(name);
           creating = false;
           original = next;
           recipe = parseRecipe(next);
@@ -209,8 +250,8 @@ export function registerStudio(ctx: vscode.ExtensionContext, watcher: SessionWat
           refreshDock();
           send();
         }
-        /** Builds the shown image, or with undefined updates everything in all images. */
-        async function run(r: Recipe | undefined) {
+        /** Builds the shown image (after saving r, if given), or updates everything in all images. */
+        async function run(r: Recipe | undefined, all = false) {
           if (build || pending) throw Error('A build is in progress.');
           pending = true;
           let lock;
@@ -226,7 +267,7 @@ export function registerStudio(ctx: vscode.ExtensionContext, watcher: SessionWat
               r = { ...r, packages: checked.filter((v) => v.status !== 'included').map((v) => v.name) };
             }
             if (r) save(r);
-            const title = r ? name : 'all images';
+            const title = all ? 'all images' : label(name);
             const started = Date.now();
             const lines: string[] = [];
             let useful = '';
@@ -236,7 +277,7 @@ export function registerStudio(ctx: vscode.ExtensionContext, watcher: SessionWat
             }
             const task = script(
               buildScriptPath(),
-              !r ? ['-Update'] : name === 'local' ? [] : ['-Images', name],
+              all ? ['-Update'] : name === 'local' ? [] : ['-Images', name],
               (line) => {
                 const lost = /E: Unable to locate package ([a-z0-9+.-]+)/.exec(line);
                 if (lost) useful = 'Debian has no package ' + lost[1] + '.';
@@ -253,7 +294,7 @@ export function registerStudio(ctx: vscode.ExtensionContext, watcher: SessionWat
             try {
               code = await task.done;
             } catch (e) {
-              send(!r);
+              send(all);
               throw e;
             } finally {
               clearInterval(timer);
@@ -263,10 +304,19 @@ export function registerStudio(ctx: vscode.ExtensionContext, watcher: SessionWat
             if (!code) {
               invalidateImages();
               built = await listImages();
-              if (r) await select();
-              else send(true);
+              // A build never changes the image of the project, except for one just made here.
+              const current = getAgentImage(ctx, project);
+              if (all) send(true);
+              else if (name === current || created.has(name)) {
+                selected = current;
+                created.delete(name);
+                await select(); // also opens the registries of a kit added to the image in use
+              } else {
+                selected = current;
+                send();
+              }
               refreshDock(true);
-            } else send(!r);
+            } else send(all);
             post({
               type: 'built',
               ok: code === 0,
@@ -281,12 +331,13 @@ export function registerStudio(ctx: vscode.ExtensionContext, watcher: SessionWat
         }
         async function action(m: any) {
           if (!m || typeof m.action !== 'string' || closed) return;
-          if (launcher !== launcherPath()) throw Error('Launcher changed. Reopen Setup.');
+          if (launcher !== launcherPath()) throw Error('Launcher changed. Reopen the puddibox page.');
           if (m.action === 'ready') {
             load(typeof initial?.name === 'string' && names().includes(initial.name) ? initial.name : selected);
-            post({ type: 'show', page: pageOf(initial) });
+            post({ type: 'show', page: pageOf(initial), select: selectOf(initial) });
             if (initial === 'createImage') await create(false);
-            if (initial === 'updateImages') void action({ action: 'updateAll' }).catch((e) => post({ type: 'error', text: String(e) }));
+            if (initial === 'updateImages') start('updateAll');
+            if (initial === 'buildImages') start('buildSelected');
             built = await listImages();
             post({ type: 'dates', items: Object.fromEntries(built ?? []) });
             if (built?.has('claude-sandbox:local')) void loadPackages().then(() => post({ type: 'packagesReady' }));
@@ -301,6 +352,7 @@ export function registerStudio(ctx: vscode.ExtensionContext, watcher: SessionWat
           }
           if (m.action === 'settings') return settings.handle(m.kind, m.arg);
           if (m.action === 'network') return network();
+          if (m.action === 'webTools' && project && st && typeof m.arg === 'boolean') return setWebTools(m.arg);
           if (m.action === 'internet' && project && typeof m.arg === 'boolean') {
             await vscode.commands.executeCommand('puddibox.setInternet', m.arg, project);
             return network();
@@ -394,13 +446,20 @@ export function registerStudio(ctx: vscode.ExtensionContext, watcher: SessionWat
             }
             case 'build':
               return run(m.arg ?? { packages: [], commands: '' });
-            case 'updateAll':
+            case 'buildSelected':
+              load(getAgentImage(ctx, project));
               return run(undefined);
+            case 'updateAll':
+              return run(undefined, true);
           }
+        }
+        /** A build asked for from outside the page. The action names which state the page has to reset. */
+        function start(kind: 'updateAll' | 'buildSelected') {
+          void action({ action: kind }).catch((e) => post({ type: 'error', action: kind === 'updateAll' ? kind : 'build', text: String(e) }));
         }
         p.webview.onDidReceiveMessage(
           (m) =>
-            void (m?.dock ? dockMessage(m.dock) : action(m)).catch((e) =>
+            void (m?.dock ? dockMessage(m.dock, (dock) => post({ dock })) : action(m)).catch((e) =>
               post({ type: 'error', action: m?.action, kind: m?.kind, text: String(e) }),
             ),
         );
@@ -410,14 +469,18 @@ export function registerStudio(ctx: vscode.ExtensionContext, watcher: SessionWat
             p.reveal();
             if (typeof a === 'object' && a && typeof a.name === 'string' && names().includes(a.name) && !pending) {
               load(a.name);
-              post({ type: 'show', page: 'images' });
+              post({ type: 'show', page: 'image' });
             } else if (a === 'updateImages') {
-              post({ type: 'show', page: 'images' });
-              void action({ action: 'updateAll' }).catch((e) => post({ type: 'error', text: String(e) }));
+              post({ type: 'show', page: 'image' });
+              start('updateAll');
+            } else if (a === 'buildImages') {
+              post({ type: 'show', page: 'image' });
+              // The page knows about unsaved edits, so it decides.
+              if (!pending) post({ type: 'buildRequest' });
             } else if (a === 'createImage') {
-              post({ type: 'show', page: 'images' });
+              post({ type: 'show', page: 'image' });
               void action({ action: 'new' }).catch((e) => post({ type: 'error', text: String(e) }));
-            } else post({ type: 'show', page: pageOf(a) });
+            } else post({ type: 'show', page: pageOf(a), select: selectOf(a) });
           },
           dispose: () => p.dispose(),
         };
@@ -426,19 +489,26 @@ export function registerStudio(ctx: vscode.ExtensionContext, watcher: SessionWat
           if (st && path.basename(d.uri.fsPath) === st.id + '.txt') void network();
         });
         const sessions = watcher.onDidChange(() => void network());
-        // The internet switch is also in the dock.
+        const keys = onKeyChange((stored) => void settings.keyChanged(stored));
+        const saves = onDomainsSaved(() => void network());
+        // The page is a screen of the same state as the side bar, which gets shorter meanwhile.
+        const removeScreen = addScreen({ get visible() { return !closed && p.visible !== false; }, page: { project }, post: (dock) => post({ dock }) });
         p.onDidChangeViewState(() => {
+          // The internet switch is also in the side bar.
           if (p.active) void network();
+          if (p.visible) void dockMessage({ type: 'ready' });
+          else refreshDock();
         });
-        // The Overview page is the dock on a second screen.
-        const removeScreen = addScreen({ get visible() { return !closed && p.visible; }, post: (dock) => post({ dock }) });
         p.onDidDispose(() => {
           if (maximized && hadDock) void vscode.commands.executeCommand('puddibox.dock.focus');
           closed = true;
           win.dispose();
           saved.dispose();
           sessions.dispose();
+          keys.dispose();
+          saves.dispose();
           removeScreen();
+          refreshDock();
           opened = undefined;
           build?.cancel();
         });

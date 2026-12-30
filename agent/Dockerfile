@@ -69,16 +69,11 @@ RUN set -eu; cd /usr/local/share/puddibox/providers; sed -i 's/\r$//' *; chmod 0
     for a in $AGENTS; do ./"${a%%=*}".sh install "${a#*=}"; done; \
     echo "$AGENTS" | tr ' ' '\n' > ../agents
 
-# Runtime environment.
+# Runtime environment. The variables of an agent are in its .json; the launcher sets them.
 # PYTHONDONTWRITEBYTECODE: no .pyc files in the shared project folder. Windows Python would
 # load a .pyc whose header matches the source, so any .pyc after a session is suspicious.
 ENV HOME=/home/claude \
     PATH=/home/claude/.local/bin:${PATH} \
-    CLAUDE_CONFIG_DIR=/home/claude/.claude \
-    CODEX_HOME=/home/claude/.codex \
-    DISABLE_AUTOUPDATER=1 \
-    BASH_DEFAULT_TIMEOUT_MS=300000 \
-    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     UV_PYTHON_DOWNLOADS=never \
     UV_LINK_MODE=copy \
@@ -89,9 +84,10 @@ ENV HOME=/home/claude \
 RUN git config --system --add safe.directory /workspace
 
 # /run/puddibox-gui: display socket and test frames (gui-ctl), only for user claude.
-# /run/puddibox-ask, -tools: question of ask-install (claude) and its answer (root).
+# /run/puddibox-ask, -tools: questions of ask-install, ask-domain and ask-commit (claude) and the answers (root).
 # /tmp/.X11-unix: an X server that does not run as root cannot create it.
-RUN mkdir -p /workspace /home/claude/.claude /home/claude/.codex /home/claude/.cache/uv \
+RUN mkdir -p /workspace /home/claude/.cache/uv \
+ && jq -r .configDir /usr/local/share/puddibox/providers/*.json | xargs -d '\n' mkdir -p \
  && find /home/claude ! -user claude -exec chown -h claude:claude {} + \
  && install -d -o claude -g claude -m 0700 /run/puddibox-gui \
  && install -d -o claude -g claude -m 0700 /run/puddibox-ask \
@@ -102,11 +98,11 @@ COPY entrypoint.sh check-egress.sh winrun gui-ctl tools-ctl image-info /usr/loca
 RUN cd /usr/local/bin \
  && sed -i 's/\r$//' entrypoint.sh check-egress.sh winrun gui-ctl tools-ctl image-info \
  && chmod 0755 entrypoint.sh check-egress.sh winrun gui-ctl tools-ctl image-info \
- && ln -s gui-ctl gui-run && ln -s gui-ctl gui-shot && ln -s tools-ctl ask-install
+ && ln -s gui-ctl gui-run && ln -s gui-ctl gui-shot && ln -s tools-ctl ask-install && ln -s tools-ctl ask-commit && ln -s tools-ctl ask-domain
 
 # Build gates: fail the build early if something essential is missing.
 RUN set -eu; \
-    for c in setpriv tini git curl rg timeout getent jq winrun gui-run gui-shot ask-install Xvnc openbox xdotool scrot socat; do \
+    for c in setpriv tini git curl rg timeout getent jq winrun gui-run gui-shot ask-install ask-commit ask-domain Xvnc openbox xdotool scrot socat; do \
       command -v "$c" >/dev/null || { echo "missing tool: $c" >&2; exit 1; }; \
     done; \
     winrun --help 2>/dev/null; \

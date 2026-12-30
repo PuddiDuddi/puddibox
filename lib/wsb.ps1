@@ -239,8 +239,7 @@ function New-WsbConfigXml([hashtable]$Cfg) {
     }
     $folders = @(
         (Folder $Cfg.Project 'C:\project' $true),
-        (Folder $Cfg.OutDir 'C:\out' $false),
-        (Folder $Cfg.FilesDir 'C:\files' $true)
+        (Folder $Cfg.OutDir 'C:\out' $false)
     )
     if ($Cfg.ToolsDir) { $folders += (Folder $Cfg.ToolsDir 'C:\tools' $true) }
     return '<Configuration><Networking>Disable</Networking><vGPU>Disable</vGPU>' +
@@ -348,6 +347,7 @@ function Start-WsbSandbox([hashtable]$Cfg, [hashtable]$Shared) {
         $e = Invoke-WsbExec $Cfg $Shared 'cmd.exe /d /c exit 0' $null 20
         if ($e.Ok) {
             $Shared.Synced = $false
+            $Shared.FilesCopied = $null
             $Shared.ToolPath = Get-WsbToolPath $Cfg
             # Smart App Control asks the internet about each installer. Without network an installer
             # hangs for minutes. Off only in this throwaway machine; the host is not touched.
@@ -501,6 +501,22 @@ function Request-WsbPermission([hashtable]$Cfg, [hashtable]$Shared, [string]$Id,
     return 'the user did not answer the permission question. Continue without Windows and say what stays untested.'
 }
 
+# Makes a folder in the sandbox equal to a host folder. Returns $null, or an error text.
+# A mapped folder shows host changes unreliably after the guest first read it (new files stay
+# hidden for minutes, measured). A share made now shows the current state, so every copy uses a
+# fresh share; the same sandbox path cannot be refreshed.
+function Copy-WsbFolder([hashtable]$Cfg, [hashtable]$Shared, [string]$HostDir, [string]$GuestDir, [string]$Options, [string]$LogName, [int]$TimeoutSec) {
+    $n = [int]$Shared.ShareCount + 1
+    $sh = Invoke-WsbCli @('share', '--id', [string]$Shared.SandboxId, '-f', $HostDir, '-s', "C:\snap$n", '--raw') 30 $Shared
+    if ($sh.ExitCode -ne 0) { return "wsb share: $(($sh.Out + ' ' + $sh.Err).Trim())" }
+    $Shared.ShareCount = $n
+    $cl = "cmd.exe /d /s /c `"robocopy C:\snap$n $GuestDir /MIR $Options /NFL /NDL /NJH /NJS > C:\out\$LogName 2>&1`""
+    $s = Invoke-WsbExec $Cfg $Shared $cl $null $TimeoutSec
+    if (-not $s.Ok) { return $s.Error }
+    if ($s.ExitCode -ge 8) { return "robocopy exit $($s.ExitCode), see $LogName" }
+    return $null
+}
+
 function Invoke-WsbRequestItem([hashtable]$Cfg, [hashtable]$Shared, [System.IO.FileSystemInfo]$Item) {
     $m = [regex]::Match($Item.Name, '^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.json$', 'None')
     if (-not $m.Success) {
@@ -537,18 +553,17 @@ function Invoke-WsbRequestItem([hashtable]$Cfg, [hashtable]$Shared, [System.IO.F
     }
     if ($v.Sync -or -not $Shared.Synced) {
         # The first run always syncs: C:\work does not exist yet.
-        # A mapped folder shows host changes unreliably after the guest first read it (new files
-        # stay hidden for minutes, measured). A share made now shows the current state, so every
-        # sync copies from a fresh share; the same sandbox path cannot be refreshed.
-        $n = [int]$Shared.ShareCount + 1
-        $sh = Invoke-WsbCli @('share', '--id', [string]$Shared.SandboxId, '-f', $Cfg.Project, '-s', "C:\snap$n", '--raw') 30 $Shared
-        if ($sh.ExitCode -ne 0) { & $fail "sync failed: wsb share: $(($sh.Out + ' ' + $sh.Err).Trim())"; return }
-        $Shared.ShareCount = $n
-        $cl = "cmd.exe /d /s /c `"robocopy C:\snap$n C:\work /MIR /XD .venv node_modules /NFL /NDL /NJH /NJS > C:\out\$id.sync.log 2>&1`""
-        $s = Invoke-WsbExec $Cfg $Shared $cl $null $v.TimeoutSec
-        if (-not $s.Ok) { & $fail "sync failed: $($s.Error)"; return }
-        if ($s.ExitCode -ge 8) { & $fail "sync failed: robocopy exit $($s.ExitCode), see $id.sync.log"; return }
+        $err = Copy-WsbFolder $Cfg $Shared $Cfg.Project 'C:\work' '/XD .venv node_modules' "$id.sync.log" $v.TimeoutSec
+        if ($err) { & $fail "sync failed: $err"; return }
         $Shared.Synced = $true
+    }
+    # C:\files on every run, also with --no-sync. An empty folder is copied once, or to empty the copy.
+    if (Test-WsbIsLink $Cfg.FilesDir) { & $fail 'the files folder is a link'; return }
+    $any = @(Get-ChildItem -LiteralPath $Cfg.FilesDir -Force -ErrorAction SilentlyContinue | Select-Object -First 1).Count -gt 0
+    if ($any -or $Shared.FilesCopied -ne 'empty') {
+        $err = Copy-WsbFolder $Cfg $Shared $Cfg.FilesDir 'C:\files' '' "$id.files.log" $v.TimeoutSec
+        if ($err) { & $fail "copy of the files folder failed: $err"; return }
+        $Shared.FilesCopied = $(if ($any) { 'full' } else { 'empty' })
     }
     # Parentheses make the redirection apply to the whole command line (a & b | c).
     # The tools come last in PATH, so they never replace a Windows command.

@@ -25,6 +25,14 @@ function Get-CredentialFormat($Provider, [string]$Value) {
     return $null
 }
 
+# The site that the start check must find blocked: a real one that the allowlist does not open.
+function Get-BlockedTestHost([string[]]$Domains) {
+    foreach ($h in 'example.com', 'example.net', 'example.org', 'www.iana.org', 'www.wikipedia.org') {
+        if (-not ($Domains | Where-Object { $_ -eq $h -or ($_.StartsWith('.') -and ".$h".EndsWith($_)) })) { return $h }
+    }
+    throw 'The allowed domains cover every site that the start check uses to test the network. Remove one of: example.com, example.net, example.org, www.iana.org, www.wikipedia.org.'
+}
+
 # Would this allowlist entry open the API of any agent? With an open API host, a request with an
 # attacker's key carries data out.
 function Test-ApiDomain([string]$Domain) {

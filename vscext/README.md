@@ -3,26 +3,34 @@
 Starts and controls puddibox sessions. Install it as described in the [main README](../README.md).
 It needs the puddibox folder in `%USERPROFILE%\puddibox`; for another place set `puddibox.launcherPath`.
 
-## Panel (`Ctrl+Alt+P`)
+## Side bar (`Ctrl+Alt+P`)
 
-- **Session:** start, stop, preview of windows and web servers, and **Changes** with **Review all**.
-  `runs code` marks files that tests, builds, installs or CI execute.
-- **Setup:** agent and key, image, network, Windows Sandbox, volumes.
-- **ALERT** appears when the agent left files that Windows runs by itself.
+What needs you now:
 
-## Setup tab
+- questions of the agent: a domain, a Debian package, or a command in Windows Sandbox
+- **Commit:** a commit that the agent proposes. **Review** opens it as one diff. The `+` next to a line adds a note, **Send notes**
+  sends them to the agent, and **Commit** saves exactly what you reviewed, without Git hooks. Nothing is pushed.
+- **Changes** since the last commit. `runs code` marks files that tests, builds, installs or CI execute.
+- **Check these:** the agent left files that Windows runs by itself.
+- blocked domains, web servers, the test screen, and sessions of other projects
 
-| Page | What it does |
+## The puddibox page (**⚙**)
+
+| Tab | What it does |
 |---|---|
-| Overview | all running sessions, with names you can change |
-| Images | what is in each image, new images from language kits and Debian packages, **Update everything** |
-| Windows tools | tools from winget for Windows Sandbox |
-| Network | domains of the project, ready templates, **Allow all sites** for one session |
-| Settings | agent, key, folders, look |
+| Now | changes with their differences, the session, and what the next session uses |
+| Network | domains of the project, ready templates, blocked domains, **API requests**, provider web search, **Allow all sites** for one session |
+| Image | what is in each image, new images from language kits and Debian packages, **Update all** |
+| Settings | agent and key, folders, look, volumes, Windows Sandbox and its tools from winget |
+
+**API requests** lists the requests of the running session to the AI service: time, model, status, tokens and duration.
+`Refused` means that the proxy stopped a request before it left. The log never holds text of the conversation and ends with the session.
+
+After an update of puddibox, rebuild the images too: the agent's side of these features is in them.
 
 ## Shortcuts
 
-`Ctrl+Alt+C` starts the agent, `Ctrl+Alt+Shift+C` starts it without questions. Everything else is in the Command Palette under `puddibox`.
+`Ctrl+Alt+R` starts the agent, `Ctrl+Alt+Shift+R` starts it without questions. Everything else is in the Command Palette under `puddibox`.
 
 ## Settings
 

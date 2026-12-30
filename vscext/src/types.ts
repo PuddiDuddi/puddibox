@@ -19,6 +19,8 @@ export interface ProjectStatus {
   provider?: string;
   providers?: Provider[];
   reviewPending: boolean;
+  /** Provider web search and fetch for this project; with the feature 'webTools'. */
+  webTools?: boolean;
   images: { agent: string; egressProxy: string; apiProxy: string };
   /** Last finished review, from %USERPROFILE%\puddibox\state\<id>.last-review.json. */
   lastReview?: LastReview | null;

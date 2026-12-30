@@ -57,7 +57,12 @@ fi
 #    folders on the volume itself (-xdev), and -h never follows a link, so a link that the agent
 #    plants cannot redirect the chown to a file outside the volume.
 rmdir /workspace/.venv/lost+found 2>/dev/null || true
-for vol in /workspace/.venv "$CLAUDE_CONFIG_DIR" "$CODEX_HOME" "$UV_CACHE_DIR"; do
+config=""
+if [ -n "${AGENT:-}" ]; then
+  config=$(jq -r .configDir "${provider%.sh}.json")
+  [[ "$config" =~ ^/home/claude/\.[a-z0-9-]+$ ]] || fail "bad configDir of the agent '$AGENT'"
+fi
+for vol in /workspace/.venv $config "$UV_CACHE_DIR"; do
   [ -d "$vol" ] || continue
   find "$vol" -xdev \( -type f -o -type d \) ! -user claude -exec chown -h claude:claude {} +
 done

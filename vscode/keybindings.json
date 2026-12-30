@@ -1,8 +1,8 @@
-// The puddibox extension already binds ctrl+alt+c / ctrl+alt+shift+c to its own commands.
+// The puddibox extension already binds ctrl+alt+r / ctrl+alt+shift+r to its own commands.
 // These task entries are only for use WITHOUT the extension; do not add both.
 // Add them to your keybindings.json
 // (Command Palette > "Preferences: Open Keyboard Shortcuts (JSON)").
 [
-  { "key": "ctrl+alt+c", "command": "workbench.action.tasks.runTask", "args": "Claude (sandbox)" },
-  { "key": "ctrl+alt+shift+c", "command": "workbench.action.tasks.runTask", "args": "Claude (sandbox, bypass permissions)" }
+  { "key": "ctrl+alt+r", "command": "workbench.action.tasks.runTask", "args": "Claude (sandbox)" },
+  { "key": "ctrl+alt+shift+r", "command": "workbench.action.tasks.runTask", "args": "Claude (sandbox, bypass permissions)" }
 ]

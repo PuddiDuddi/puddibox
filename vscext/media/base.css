@@ -1,0 +1,492 @@
+/* Colours and controls of the side bar and the puddibox page. Two themes: "atrament" (neutral greys
+   and blue) and "vscode" (follows the editor theme). Red is only for what needs the user. */
+:root {
+  --bg: #1a1b1d;
+  --field: #131416;
+  --raised: #282b2f;
+  --hover: #363a40;
+  --line: #2f3236;
+  --edge: #464a50;
+  --text: #ebecee;
+  --muted: #a3a7ad;
+  --accent: #7db4ff;
+  --accent-hover: #a3caff;
+  --on-accent: #0c1c33;
+  --chosen: #243244;
+  --ok: #7ccf9b;
+  --warn: #e8bd62;
+  --danger: #ff958a;
+  --danger-bg: #3d2422;
+  --added: #1d3327;
+  --removed: #3a2323;
+  --mono: var(--vscode-editor-font-family, Consolas), ui-monospace, monospace;
+  color-scheme: dark;
+}
+.theme-vscode {
+  --bg: var(--vscode-editor-background);
+  --field: var(--vscode-input-background, var(--vscode-editor-background));
+  --raised: var(--vscode-button-secondaryBackground);
+  --hover: var(--vscode-list-hoverBackground);
+  --line: var(--vscode-panel-border, var(--vscode-widget-border, rgba(128, 128, 128, 0.35)));
+  --edge: var(--vscode-input-border, var(--vscode-widget-border, rgba(128, 128, 128, 0.5)));
+  --text: var(--vscode-foreground);
+  --muted: var(--vscode-descriptionForeground);
+  --accent: var(--vscode-textLink-foreground);
+  --accent-hover: var(--vscode-textLink-activeForeground);
+  --on-accent: var(--vscode-button-foreground);
+  --chosen: var(--vscode-list-inactiveSelectionBackground);
+  --ok: var(--vscode-testing-iconPassed, #73c991);
+  --warn: var(--vscode-editorWarning-foreground, #cca700);
+  --danger: var(--vscode-errorForeground, #f48771);
+  --danger-bg: var(--vscode-inputValidation-errorBackground, rgba(190, 40, 40, 0.18));
+  --added: var(--vscode-diffEditor-insertedLineBackground, rgba(60, 170, 90, 0.2));
+  --removed: var(--vscode-diffEditor-removedLineBackground, rgba(220, 70, 70, 0.2));
+  color-scheme: normal;
+}
+body.vscode-light.theme-vscode,
+body.vscode-high-contrast-light.theme-vscode {
+  color-scheme: light;
+}
+
+* {
+  box-sizing: border-box;
+}
+html,
+body {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+}
+body {
+  background: var(--bg);
+  color: var(--text);
+  font:
+    13px/1.45 var(--vscode-font-family, 'Segoe UI'),
+    system-ui,
+    sans-serif;
+  overflow: hidden;
+}
+h1,
+h2,
+p {
+  margin: 0;
+}
+p {
+  overflow-wrap: anywhere;
+}
+i.grow,
+.grow {
+  flex: 1;
+  min-width: 0;
+}
+.cut {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+/* A long name keeps its end: that part says where a domain or a file really is. */
+.tail {
+  direction: rtl;
+  text-align: left;
+}
+.tail > bdi {
+  direction: ltr;
+  unicode-bidi: isolate;
+}
+.muted {
+  color: var(--muted);
+}
+.ok {
+  color: var(--ok);
+}
+.warn {
+  color: var(--warn);
+}
+.danger {
+  color: var(--danger);
+}
+.mono,
+code,
+pre,
+textarea {
+  font-family: var(--mono);
+  font-size: 12px;
+}
+code {
+  overflow-wrap: anywhere;
+}
+[hidden] {
+  display: none !important;
+}
+
+button,
+input,
+select,
+textarea {
+  font-family: inherit;
+  color: inherit;
+  max-width: 100%;
+}
+button,
+input,
+select {
+  font-size: 13px;
+}
+button {
+  border: 0;
+  border-radius: 4px;
+  padding: 6px 12px;
+  background: var(--raised);
+  cursor: pointer;
+  font-weight: 600;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+button:hover {
+  background: var(--hover);
+}
+.theme-vscode button {
+  color: var(--vscode-button-secondaryForeground, var(--text));
+}
+button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+button:focus-visible,
+select:focus-visible,
+input:focus-visible,
+textarea:focus-visible,
+summary:focus-visible,
+.item:focus-visible {
+  outline: 1px solid var(--vscode-focusBorder, var(--accent));
+  outline-offset: -1px;
+}
+button.primary,
+.theme-vscode button.primary {
+  background: var(--vscode-button-background, var(--accent));
+  color: var(--vscode-button-foreground, var(--on-accent));
+}
+button.primary:hover {
+  background: var(--vscode-button-hoverBackground, var(--accent-hover));
+}
+.theme-atrament button.primary,
+:root:not(.theme-vscode) body:not(.theme-vscode) button.primary {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+.theme-atrament button.primary:hover {
+  background: var(--accent-hover);
+}
+button.red,
+.theme-vscode button.red {
+  background: var(--danger-bg);
+  color: var(--danger);
+  border: 1px solid var(--danger);
+  padding-block: 5px;
+}
+button.link,
+.theme-vscode button.link {
+  background: none;
+  color: var(--accent);
+  padding: 2px 4px;
+  text-align: left;
+}
+button.link:hover {
+  text-decoration: underline;
+}
+button.link.quiet,
+.theme-vscode button.link.quiet {
+  color: var(--muted);
+}
+button.link.danger,
+.theme-vscode button.link.danger {
+  color: var(--danger);
+}
+input,
+select,
+textarea {
+  background: var(--field);
+  border: 1px solid var(--edge);
+  border-radius: 5px;
+  padding: 5px 9px;
+  min-width: 0;
+}
+select {
+  text-overflow: ellipsis;
+}
+textarea {
+  width: 100%;
+  min-height: 110px;
+  resize: vertical;
+  line-height: 1.6;
+}
+
+/* A caption with a line, then the content of the block. */
+.head {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  padding: 10px 14px 6px;
+  font-size: 14px;
+  font-weight: 600;
+  white-space: nowrap;
+  min-width: 0;
+  flex: none;
+}
+.head > span:first-child {
+  flex: 0 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+.head > i {
+  flex: 1 1 8px;
+  height: 1px;
+  background: var(--line);
+}
+.head > .note {
+  flex: 0 100 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--muted);
+}
+.block {
+  padding: 0 14px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex: none;
+  min-width: 0;
+}
+.kv {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px 10px;
+  align-items: center;
+  min-width: 0;
+}
+.kv > * {
+  min-width: 0;
+  max-width: 100%;
+}
+.kv > .value {
+  overflow-wrap: anywhere;
+  text-align: right;
+  margin-left: auto;
+}
+.kv > select {
+  flex: 1 1 110px;
+  max-width: 220px;
+  margin-left: auto;
+}
+.kv > .cut {
+  flex: 1 1 60px;
+}
+.row {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+  min-width: 0;
+}
+.bar {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--line);
+  flex: none;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.item {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  width: 100%;
+  padding: 4px 14px;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  font-weight: 400;
+  text-align: left;
+  min-width: 0;
+  flex: none;
+}
+button.item,
+.theme-vscode button.item {
+  color: var(--text);
+}
+button.item:hover {
+  background: var(--raised);
+}
+button.item.on {
+  background: var(--chosen);
+}
+.item > .mark {
+  width: 12px;
+  flex: none;
+  font-weight: 700;
+}
+.item > .tag {
+  font-size: 11px;
+  flex: none;
+}
+.stack > .cut {
+  display: block;
+}
+.req button {
+  white-space: normal;
+}
+.item.tall {
+  align-items: flex-start;
+  padding: 8px 14px;
+}
+.item small,
+.stack small {
+  display: block;
+  color: var(--muted);
+  font-size: 12px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+/* Long lists show the first items and a link for the rest, so one list never fills the panel. */
+button.rest {
+  align-self: flex-start;
+  flex: none;
+  margin: 2px 10px;
+}
+.block > button.rest {
+  margin: 0;
+}
+
+.req {
+  background: var(--danger-bg);
+  border-bottom: 1px solid var(--danger);
+  padding: 10px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex: none;
+  min-width: 0;
+}
+.req pre,
+.req .what {
+  margin: 0;
+  padding: 4px 8px;
+  border-radius: 4px;
+  background: var(--field);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 90px;
+  overflow: auto;
+  min-width: 0;
+}
+.req p {
+  max-height: 70px;
+  overflow: auto;
+}
+.spin {
+  width: 13px;
+  height: 13px;
+  flex: none;
+  border: 2px solid var(--edge);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: rotate 0.8s linear infinite;
+}
+@keyframes rotate {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* The menu of rarer actions. */
+.menu {
+  position: relative;
+  flex: none;
+}
+.menu > summary {
+  list-style: none;
+  padding: 3px 8px;
+  cursor: pointer;
+  font-weight: 700;
+}
+.menu > summary::-webkit-details-marker {
+  display: none;
+}
+.menu > div {
+  position: absolute;
+  right: 0;
+  top: 100%;
+  display: grid;
+  gap: 2px;
+  z-index: 5;
+  width: max-content;
+  max-width: min(260px, 80vw);
+  background: var(--bg);
+  border: 1px solid var(--edge);
+  border-radius: 5px;
+  padding: 5px;
+  box-shadow: 0 6px 15px #0006;
+}
+.menu > div > button {
+  text-align: left;
+}
+
+button.shot,
+.theme-vscode button.shot {
+  display: block;
+  width: 100%;
+  padding: 0;
+  background: var(--field);
+  border: 1px solid var(--line);
+  flex: none;
+}
+.shot img {
+  display: block;
+  width: 100%;
+  max-height: 260px;
+  object-fit: contain;
+}
+.strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 5px;
+}
+
+/* Setup list */
+.step > .mark {
+  color: var(--muted);
+}
+.step.done > .mark {
+  color: var(--ok);
+}
+
+/* A command for the user to type. */
+.command {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: var(--raised);
+  padding: 6px 8px;
+  border-radius: 4px;
+  margin: 0;
+}
+/* The proposed commit: the text of the agent as it will be in git. */
+.commit .title {
+  overflow-wrap: anywhere;
+}
+.commit .body {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 120px;
+  overflow: auto;
+}

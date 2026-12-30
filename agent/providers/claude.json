@@ -3,7 +3,8 @@
   "name": "Claude Code",
   "vendor": "Anthropic",
   "apiHost": "api.anthropic.com",
-  "paths": ["/v1/messages"],
+  "paths": ["/v1/messages", "/v1/messages/count_tokens"],
+  "query": ["beta"],
   "credentialTarget": "puddibox:claude-oauth-token",
   "credentialHelp": "Paste a token from 'claude setup-token' (subscription) or an API key from platform.claude.com.",
   "credentials": [
@@ -36,6 +37,12 @@
   "instructionsFlag": "--append-system-prompt",
   "subcommands": ["accept-program", "agents", "attach", "auth", "auto-mode", "doctor", "gateway", "import", "install", "logs", "mcp", "plugin", "plugins", "purge", "respawn", "rm", "setup-token", "stop", "kill", "ultrareview", "update", "upgrade"],
   "configDir": "/home/claude/.claude",
+  "env": {
+    "CLAUDE_CONFIG_DIR": "/home/claude/.claude",
+    "DISABLE_AUTOUPDATER": "1",
+    "BASH_DEFAULT_TIMEOUT_MS": "300000",
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"
+  },
   "projectDir": ".claude",
   "asks": true,
   "usage": true

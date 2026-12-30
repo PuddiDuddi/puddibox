@@ -5,10 +5,12 @@ import { registerDock } from './dock/view';
 import { closePreview } from './preview';
 import { registerSessionIndicator } from './sessionIndicator';
 import { createSessionWatcher } from './sessions';
+import { initSessionDomains } from './sessionDomains';
 import { registerReminder } from './updates';
 import { registerUsage } from './usage';
 
 export function activate(context: vscode.ExtensionContext): void {
+  initSessionDomains(context);
   const watcher = createSessionWatcher(context);
   context.subscriptions.push(watcher);
   registerSessionIndicator(context, watcher);

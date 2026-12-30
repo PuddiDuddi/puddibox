@@ -13,7 +13,7 @@ exports.run = async function () {
   await new Promise((resolve) => setTimeout(resolve, 3000));
   const tabs = vscode.window.tabGroups.all.flatMap((group) => group.tabs.map((t) => t.label));
   assert(
-    tabs.some((t) => t.includes('Setup')),
+    tabs.some((t) => t.includes('puddibox')),
     JSON.stringify(tabs),
   );
   await vscode.commands.executeCommand('puddibox.images', 'winTools');

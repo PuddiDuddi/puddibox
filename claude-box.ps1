@@ -29,7 +29,7 @@
   .\claude-box.ps1                       # current folder, normal permission prompts
   .\claude-box.ps1 -Path D:\proj\foo -Bypass
   .\claude-box.ps1 -Shell                # bash in the same sandbox instead of the agent
-  .\claude-box.ps1 -Provider codex       # another agent; the default is chosen in Setup > Settings
+  .\claude-box.ps1 -Provider codex       # another agent; the default is chosen in the puddibox Settings tab
   .\claude-box.ps1 -AllowDomain github.com,.githubusercontent.com   # also opens an exfiltration path
   .\claude-box.ps1 -Continue             # continue the last conversation
   .\claude-box.ps1 -Resume               # pick a conversation to resume
@@ -44,6 +44,8 @@
   .\claude-box.ps1 -Image claude-sandbox:web    # agent image with more tools, see agent\images
   .\claude-box.ps1 -Install ffmpeg,libgtk-3-0    # Debian packages for the running sandbox of this project
   .\claude-box.ps1 -RootShell                    # root terminal with internet in the running sandbox
+  .\claude-box.ps1 -Shell                        # during a session: a second shell in the running sandbox
+  .\claude-box.ps1 -SetWebTools on               # allow the web tools of the API provider for this project
   .\claude-box.ps1 -WinTools Add -ToolId astral-sh.uv   # tool for Windows Sandbox from winget; also List, Search, Info, Updates, Remove
   .\claude-box.ps1 -Timing                       # print the time of each start step
   .\claude-box.ps1 -TestWindowsSandbox [-WindowsSandbox Gui]   # start a sandbox, run ver, stop it
@@ -69,6 +71,9 @@ param(
     [switch]$Pause,
     [switch]$SetToken,
     [switch]$RemoveToken,
+    # Web search, web fetch and other tools that run at the API provider, for this project.
+    [ValidateSet('', 'on', 'off')]
+    [string]$SetWebTools = '',
     [switch]$Status,
     [switch]$Json,
     [ValidateSet('None', 'Headless', 'Gui')]
@@ -114,6 +119,10 @@ trap {
     break
 }
 
+# Settings folders of AI agents: those that puddibox runs, and others that people start on Windows.
+$AgentFolders = (@('gemini', 'agents', 'cursor', 'grok', 'opencode', 'pi', 'qwen', 'vibe') +
+    @(Get-Providers | ForEach-Object { $_.projectDir.TrimStart('.') }) | Select-Object -Unique) -join '|'
+
 # Files that Windows runs or trusts WITHOUT the user reading them, and that have no place in
 # normal work: the git diff does not show them, or they hide in folders nobody opens. Ordinary
 # project files (pyproject.toml, conftest.py, package.json, ...) are left to the git diff.
@@ -121,13 +130,14 @@ trap {
 # the project, with '/' separators. The root .git is handled separately (config, hooks, info).
 $ReviewPattern = '(?ix)
     (^|/)\.git(/|$)
-  | (^|/)\.(vscode|claude|codex|gemini)(/|$)
+  | (^|/)\.(vscode|AGENT_FOLDERS|idea|devcontainer)(/|$)
+  | (^|/)\.(mcp|devcontainer)\.json$
   | ^\.venv$
   | \.code-workspace$
   | (^|/)\.env[^/]*$
   | (^|/)(sitecustomize|usercustomize)\.py$
   | \.(pth|pyc|pyo|bat|cmd|com|exe|dll|scr|msi|lnk|ps1|psm1|vbs|wsf|hta)$
-'
+'.Replace('AGENT_FOLDERS', $AgentFolders)
 
 # Why a path is in the review: one sentence for the user. Order matters (most specific first).
 function Get-ReviewReason([string]$Path, [string]$Value) {
@@ -135,7 +145,10 @@ function Get-ReviewReason([string]$Path, [string]$Value) {
     if ($Path -match '^\.git/') { return 'Git settings or hooks. Windows git runs them.' }
     if ($Path -match '(^|/)\.git(/|$)') { return 'Nested git repository. Windows git and VS Code run commands from its config.' }
     if ($Path -match '(^|/)\.vscode(/|$)|\.code-workspace$') { return 'VS Code settings or tasks. VS Code runs them on Windows.' }
-    if ($Path -match '(^|/)\.(claude|codex|gemini)(/|$)') { return 'Settings of an AI agent. Its hooks run when you start that agent on Windows.' }
+    if ($Path -match '(^|/)\.mcp\.json$') { return 'MCP server list. Editors and agents on Windows start the programs in it.' }
+    if ($Path -match '(^|/)\.idea(/|$)') { return 'JetBrains IDE settings. The IDE can run programs from them on Windows.' }
+    if ($Path -match '(^|/)\.devcontainer(/|\.json$|$)') { return 'Dev container settings. VS Code can run commands from them on Windows.' }
+    if ($Path -match "(^|/)\.($AgentFolders)(/|`$)") { return 'Settings of an AI agent. Its hooks run when you start that agent on Windows.' }
     if ($Path -eq '.venv') { return 'New Python environment. VS Code can start programs from it on Windows.' }
     if ($Path -match '(^|/)\.env[^/]*$') { return 'Environment file. The Python extension loads it for runs and tests (PYTHONSTARTUP, PYTHONPATH).' }
     if ($Path -match '\.pth$|(^|/)(sitecustomize|usercustomize)\.py$') { return 'Python runs this at every start.' }
@@ -365,16 +378,18 @@ if ($SetToken) {
     $secure = Read-Host -AsSecureString "Token"
     $token = ([Net.NetworkCredential]::new('', $secure).Password).Trim()
     $format = Get-CredentialFormat $Agent $token
-    if (-not $format) { throw "This does not look like a key for $($Agent.name). $($Agent.credentialHelp)" }
+    if (-not $format) { throw "This does not look like a key for $($Agent.name). Nothing was stored. $($Agent.credentialHelp)" }
     [PuddiboxCred]::Write($TokenTarget, "puddibox $($Agent.id)", $token)
     $token = $null
     Write-Host "Stored: $($format.kind). It is in Windows Credential Manager as '$TokenTarget', and all projects use it from the next start."
+    if ($Pause) { [void](Read-Host 'Press Enter to close') }
     exit 0
 }
 if ($RemoveToken) {
     Initialize-CredApi
     if ([PuddiboxCred]::Delete($TokenTarget)) { Write-Host "Token removed." } else { Write-Host "No stored token." }
     Write-Host "Also revoke it at $($Agent.vendor) if it may have leaked."
+    if ($Pause) { [void](Read-Host 'Press Enter to close') }
     exit 0
 }
 
@@ -429,7 +444,7 @@ if (-not $ConfigVolume) { $ConfigVolume = "$($Agent.id)-config-$Id" }
 $StateDir = Join-Path $DataDir 'state'
 # -Status changes nothing, and the extension asks it about the home folder when no project is open.
 if (-not $Status -and "$DataDir\".StartsWith("$($Project.TrimEnd('\'))\", [StringComparison]::OrdinalIgnoreCase)) {
-    throw "The data folder $DataDir is inside the project, where the agent could change it. Choose another one in Setup > Settings."
+    throw "The data folder $DataDir is inside the project, where the agent could change it. Choose another one in the puddibox Settings tab."
 }
 # Earlier versions kept the state in %LOCALAPPDATA%\claude-sandbox. Move this project's files once.
 $OldStateDir = Join-Path $env:LOCALAPPDATA 'claude-sandbox'
@@ -442,6 +457,23 @@ if (-not $Status -and (Test-Path -LiteralPath $OldStateDir)) {
 }
 $PendingReview = Join-Path $StateDir "$Id.review.json"
 $LastReview = Join-Path $StateDir "$Id.last-review.json"
+
+# Choice of the user for this project. In the data folder, where the agent cannot write it.
+# Anything but a clear "true" means blocked.
+$WebToolsFile = Join-Path $StateDir "$Id.webtools.json"
+function Get-WebTools {
+    try { return (Get-Content -Raw -LiteralPath $WebToolsFile -ErrorAction Stop | ConvertFrom-Json).webTools -eq $true }
+    catch { return $false }
+}
+
+if ($SetWebTools) {
+    if ($Status) { throw "Use -SetWebTools or -Status, not both." }
+    New-Item -ItemType Directory -Force -Path $StateDir | Out-Null
+    [ordered]@{ webTools = ($SetWebTools -eq 'on') } | ConvertTo-Json -Compress | Set-Content -LiteralPath $WebToolsFile -Encoding UTF8
+    Write-Host "Web tools of the API provider for ${Project}: $($SetWebTools.ToLowerInvariant()). This applies from the next session start."
+    if ($Pause) { [void](Read-Host 'Press Enter to close') }
+    exit 0
+}
 
 # The open question of the broker (-WindowsSandboxAsk), or $null.
 function Get-WsbAsk([string]$File) {
@@ -477,7 +509,8 @@ if ($Status) {
         images        = [ordered]@{ agent = $Image; egressProxy = $ProxyImage; apiProxy = $ApiProxyImage }
         lastReview    = $last
         # What this launcher can do, so that the extension never passes an unknown parameter.
-        features      = @('gui', 'windowsSandboxAsk', 'install', 'winTools', 'providers')
+        features      = @('gui', 'windowsSandboxAsk', 'install', 'winTools', 'providers', 'webTools', 'attachShell')
+        webTools      = [bool](Get-WebTools)
         stateDir      = (Join-Path $StateDir $Id)
         windowsSandbox = [ordered]@{
             wsbAvailable = [bool](Get-WsbExe)
@@ -498,6 +531,7 @@ if ($Status) {
         Write-Host "Volumes:        $ConfigVolume, $VenvVol, $UvCacheVol"
         Write-Host "Agent program:  $($Agent.name)"
         Write-Host "Token stored:   $stored"
+        Write-Host "Web tools:      $(if ($info.webTools) { 'allowed' } else { 'blocked' })"
         Write-Host "Review pending: $($info.reviewPending)"
         if ($last) { Write-Host "Last review:    $($last.at), $(@($last.changes).Count) change(s)" }
         Write-Host "Images:         $Image, $ProxyImage, $ApiProxyImage"
@@ -505,6 +539,26 @@ if ($Status) {
         Write-Host "Windows Sandbox: available=$($w.wsbAvailable), running=$($w.running), lock held by: $(if ($w.lockHeldBy) { $w.lockHeldBy } else { '-' })"
     }
     exit 0
+}
+
+# ---- A second shell in the running sandbox ------------------------------------------------
+#
+# "wslc exec" does not pass through entrypoint.sh: it has the environment of the container, but
+# would keep the capabilities of its user. So it starts as root, drops them like the entrypoint,
+# and the shell checks the result before it starts. Full paths only: the PATH of the image begins
+# with a folder that the agent can write, and this command starts as root.
+if ($Shell -and (Invoke-WslcQuiet exec $AgentName /bin/true)) {
+    # No double quotes: Windows PowerShell 5.1 passes them badly to native programs.
+    $check = 'if [[ $(/usr/bin/id -u) = 1000 && -n $HTTPS_PROXY ]] && ' +
+        '/usr/bin/grep -Eq ''^NoNewPrivs:[[:space:]]+1$'' /proc/self/status && ' +
+        '! /usr/bin/grep -Eq ''^Cap[A-Za-z]+:.*[1-9a-f]'' /proc/self/status; ' +
+        'then exec /bin/bash; fi; echo ''sandbox: FAIL, this shell is not restricted'' >&2; exit 1'
+    Write-Host "Shell in the running sandbox of $Project. It ends with the session."
+    wslc exec -it -u 0 -w /workspace $AgentName /usr/bin/setpriv --reuid=claude --regid=claude --init-groups --inh-caps=-all --bounding-set=-all --no-new-privs -- /bin/bash --norc --noprofile -c $check
+    $rc = $LASTEXITCODE
+    # The exit code is that of the last command typed; only a failed start is worth keeping open.
+    if ($Pause -and $rc -ne 0) { [void](Read-Host "Shell ended (exit code $rc). Press Enter to close") }
+    exit $rc
 }
 
 # ---- Install something in the running sandbox ---------------------------------------------
@@ -582,6 +636,7 @@ if ($Install -or $RootShell) {
         $mutex.ReleaseMutex()
         $mutex.Dispose()
     }
+    if ($Pause -and $rc -ne 0) { [void](Read-Host "It failed (exit code $rc). Press Enter to close") }
     exit $rc
 }
 
@@ -613,9 +668,10 @@ if ($token) {
     $format = Get-CredentialFormat $Agent $token
     if (-not $format) { throw "The stored key '$TokenTarget' does not fit $($Agent.name). Run -SetToken again." }
 } elseif (-not $Shell) {
-    throw "No token or API key for $($Agent.name) is stored. Store it in Setup > Settings, or run .\claude-box.ps1 -Provider $($Agent.id) -SetToken."
+    throw "No token or API key for $($Agent.name) is stored. Store it in the puddibox Settings tab, or run .\claude-box.ps1 -Provider $($Agent.id) -SetToken."
 }
 $TokenMode = [bool]$token
+$WebTools = [bool](Get-WebTools)
 $LabelMode = if ($Shell) { 'shell' } elseif ($Bypass) { 'bypass' } else { 'normal' }
 $LabelAuth = if ($TokenMode) { 'token' } else { 'none' }
 # Tag of our own image ("local", "web", ...). A label, because the image column of a container
@@ -694,6 +750,7 @@ $domains = @($domains | Where-Object {
     $d = $_
     -not ($domains | Where-Object { $_ -ne $d -and $_.StartsWith('.') -and ".$($d.TrimStart('.'))".EndsWith($_) })
 })
+$BlockedTestHost = Get-BlockedTestHost $domains
 $ProxyUrl = "http://${ProxyName}:3128"
 $ApiUrl = "http://${ApiName}:8080"
 $NoProxy = "localhost,127.0.0.1"
@@ -757,7 +814,8 @@ try {
     if ($TokenMode) {
         # The key goes to wslc by variable name only, never on a command line. The variable is
         # set for this process only for the run command.
-        $apiProfile = [ordered]@{ host = $Agent.apiHost; paths = @($Agent.paths); header = $format.header; prefix = $format.prefix; beta = $format.beta }
+        $apiProfile = [ordered]@{ host = $Agent.apiHost; paths = @($Agent.paths); header = $format.header; prefix = $format.prefix; beta = $format.beta
+            query = @($Agent.query); webTools = $WebTools }
         $env:API_PROFILE = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($apiProfile | ConvertTo-Json -Compress)))
         try {
             $env:API_CREDENTIAL = $token
@@ -775,11 +833,16 @@ try {
     if ($TokenMode) { wslc network connect $NetName $ApiName; Assert-Wslc "API proxy network connect" }
     Write-Timing 'network connect'
     $ready = @(@{ Name = $ProxyName; Pattern = 'Accepting HTTP Socket connections'; Fail = 'proxy: rejected|FATAL' })
-    if ($TokenMode) { $ready += @{ Name = $ApiName; Pattern = 'api-proxy: listening'; Fail = 'api-proxy: FATAL|Traceback' } }
-    Wait-ContainerReady $ready 30
+    # An older API proxy image says nothing about web tools and would not filter them.
+    if ($TokenMode) { $ready += @{ Name = $ApiName; Pattern = 'api-proxy: listening[^\n]*web tools'; Fail = 'api-proxy: FATAL|Traceback|api-proxy: listening on :\d+, upstream' } }
+    try { Wait-ContainerReady $ready 30 }
+    catch { throw "$_. If the images are older than the launcher, run .\Build-ClaudeSandbox.ps1." }
     Write-Timing 'proxies ready'
     Write-Host "Allowed domains: $(if ($domains) { $domains -join ', ' } else { 'none' })"
-    if ($TokenMode) { Write-Host "$($Agent.name): $($format.kind), through $ApiUrl (the agent does not have it)" }
+    if ($TokenMode) {
+        Write-Host "$($Agent.name): $($format.kind), through $ApiUrl (the agent does not have it)"
+        Write-Host "Web tools of $($Agent.vendor): $(if ($WebTools) { 'allowed, they can reach any address' } else { 'blocked' })"
+    }
     else { Write-Host "Shell without an API: no key for $($Agent.name) is stored" }
 
     $runArgs = @(
@@ -794,10 +857,11 @@ try {
         '--shm-size', '1g', '--ulimit', 'nproc=16384',
         '-e', "HTTPS_PROXY=$ProxyUrl", '-e', "HTTP_PROXY=$ProxyUrl", '-e', "NO_PROXY=$NoProxy",
         '-e', "https_proxy=$ProxyUrl", '-e', "http_proxy=$ProxyUrl", '-e', "no_proxy=$NoProxy",
-        '-e', 'EGRESS_MODE=proxy',
+        '-e', 'EGRESS_MODE=proxy', '-e', "EGRESS_BLOCKED_TEST_HOST=$BlockedTestHost",
         '-e', "GIT_READONLY=$(if ($gitReadOnly) { '1' } else { '0' })",
         '-e', 'VSCODE_READONLY=1',
         '-e', "AGENT=$($Agent.id)",
+        '-e', "PUDDIBOX_WEB_TOOLS=$(if ($WebTools) { '1' } else { '0' })",
         '-e', "PROJECT_DIRS_READONLY=$($agentDirs -join ' ')",
         '-e', "VENV_VOLUME=$(if ($UseVenv) { '1' } else { '0' })",
         '-e', "API_HOSTS=$((Get-Providers | ForEach-Object { $_.apiHost }) -join ' ')",
@@ -821,6 +885,7 @@ try {
             '-e', "$($format.env)=$($format.placeholder)"
         )
     }
+    if ($Agent.env) { foreach ($e in $Agent.env.PSObject.Properties) { $runArgs += @('-e', "$($e.Name)=$($e.Value)") } }
     foreach ($d in $agentDirs) { $runArgs += @('-v', "$(Join-Path $Project $d):/workspace/${d}:ro") }
     if ($gitReadOnly) {
         $runArgs += @('-v', "${gitDir}:/workspace/.git:ro")
@@ -850,7 +915,7 @@ try {
             'When a test needs real windows, use: gui-run <command> (runs it on a virtual X11 display; it blocks until the program ends), then xdotool for input and gui-shot [label] for a screenshot. ' +
             'The user sees frames in VS Code: after a visual change add one with gui-shot, or with gui-shot --file <png> for an image that a test tool made. ' +
             'Browsers and Electron work only with --no-sandbox, because the container is the sandbox. ' +
-            'If a Debian package is missing, run: ask-install --reason <short why> <package>... It asks the user and waits; the package is there at once and until the session ends. Give that shell call a timeout of 600000 ms, because a stopped command withdraws the question. For languages use their own package manager first; a language that is missing here belongs in an image, so tell the user to add it in Setup > Images. ' +
+            'If a Debian package is missing, run: ask-install --reason <short why> <package>... It asks the user and waits; the package is there at once and until the session ends. Give that shell call a timeout of 600000 ms, because a stopped command withdraws the question. For languages use their own package manager first; a language that is missing here belongs in an image, so tell the user to add it in the puddibox Image tab. ' +
             'After GUI work say that it was tested on Linux and that Windows look, dialogs and DPI were not checked.')
         if ($WsbCfg) {
             $prompts += 'Windows Sandbox is available. Use it only for what Linux cannot test (Windows APIs, native dialogs, installers, .exe builds). Run Windows commands (cmd.exe syntax) with: winrun --reason <short why> [--no-sync] [--cwd <relpath>] [--timeout <sec>] -- <command>. ' +
@@ -860,6 +925,12 @@ try {
                 'winrun prints the output and exits with the exit code of the command (125 = the launcher refused the request).'
             if ($WindowsSandboxAsk) { $prompts += 'The first winrun asks the user for permission and waits up to 4 minutes, so give that shell call a timeout of 600000 ms. If it is refused, do not try again.' }
         }
+        $prompts += 'The network is closed except for the domains that the user allowed; others fail with 403 from the proxy. If you need one, run: ask-domain --reason <short why> <host name>... It asks the user, waits up to 4 minutes and opens it at once. Give that shell call a timeout of 600000 ms, because a stopped command withdraws the question. Ask only for exact host names that the work needs. If the user says no, go on without them.'
+        if ($gitReadOnly) {
+            $prompts += 'You cannot commit, because .git is read-only; the user commits in VS Code after a review. When a piece of work is finished and tested, propose the commit: ask-commit --title <one line> --body <what and why> [<file or folder>...]. Without files it takes all changes of the project, so name the files if others changed too. Make one proposal for each separate piece of work and wait for its answer before the next one. ' +
+                'The command waits for the user and prints the answer: committed, or notes on what to change; then make the changes and run ask-commit again. If you can run a shell command in the background, do that with --timeout 28800; otherwise give the call a timeout of 600000 ms. If it ends without an answer, the question stays open: say so and stop, and use ask-commit --wait when the user comes back.'
+        }
+        if (-not $WebTools) { $prompts += 'Web search and other tools that run at the API provider are off for this project. If you need them, the user can allow web tools for the project.' }
         $addPrompt = $prompts -join ' '
         # Subcommands (claude mcp list) reject the option.
         $flag = $Agent.instructionsFlag

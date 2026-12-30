@@ -1,10 +1,15 @@
 #!/bin/bash
-# Installing Debian packages in a running sandbox. Two names, one script:
+# Questions of the agent to the user: Debian packages, domains and commits. Four names, one script:
 #
 #   ask-install [--reason <text>] <package>...   (agent) asks the user, waits, returns the result
 #
-#   tools-ctl status                 (user claude) the open question as one JSON line
-#   tools-ctl state <id> <state>     (root) started | installed | done | refused | failed
+#   ask-domain [--reason <text>] <domain>...     (agent) asks to open domains, waits, returns the result
+#   ask-commit --title <text> [--body <text>] [--timeout <s>] [<file or folder>...]   (agent)
+#   ask-commit --wait [--timeout <s>]       proposes a commit, waits, prints the answer of the user
+#
+#   tools-ctl status                 (user claude) the open questions as one JSON line
+#   tools-ctl answer <id> <answer>   (root) committed | changes | refused; the text comes from stdin
+#   tools-ctl state <id> <state>     (root) started | installed | done | allowed | refused | failed
 #   tools-ctl install <package>...   (root) installs the packages; needs http_proxy
 #   tools-ctl shell                  (root) terminal for the user; needs http_proxy
 #   tools-ctl close-shell            (root) ends that terminal after its window was closed
@@ -22,10 +27,13 @@ umask 022
 ASK_DIR=/run/puddibox-ask       # owned by claude: the question
 STATE_DIR=/run/puddibox-tools   # owned by root: the answer
 ASK=$ASK_DIR/request.json
+ASK_DOMAIN=$ASK_DIR/domain.json
 ASK_SECONDS=240
 WORK_SECONDS=3600
 # "name-" means "remove" to apt, so a name must not end with a minus.
 PKG_RE='^[a-z0-9]([a-z0-9+.-]{0,98}[a-z0-9+.])?$'
+# Whole host names only: a ".suffix" can cover the sites of strangers (.github.io), so the user writes those.
+DOMAIN_RE='^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?[.])+[a-z]{2,63}$'
 ID_RE='^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
 
 me=$(basename "$0")
@@ -38,33 +46,53 @@ check_packages() {
   for p in "$@"; do [[ "$p" =~ $PKG_RE ]] || die "not a Debian package name: ${p:0:100}" 2; done
 }
 
+check_domains() {
+  [ $# -ge 1 ] && [ $# -le 10 ] || die "give 1 to 10 domains" 2
+  local d h
+  for d in "$@"; do
+    [[ "$d" =~ $DOMAIN_RE ]] && [ "${#d}" -le 253 ] \
+      || die "not a host name: ${d:0:100}. Write it like files.example.com: no https://, path, port, wildcard or IP address" 2
+    for h in ${API_HOSTS:-}; do
+      [ "$d" != "$h" ] && [[ "$d" != *".$h" ]] || die "$d is the API of an agent and always stays closed" 2
+    done
+  done
+}
+
+# ask <packages|domains> [--reason <text>] <name>...
 cmd_ask() {
   [ "$(id -u)" != 0 ] || die "run this as user claude"
-  local reason="" id state="" deadline now
+  local kind=$1 file=$ASK what="debian package" reason="" id state="" deadline now
+  shift
+  [ "$kind" = packages ] || { file=$ASK_DOMAIN; what="domain"; }
   if [ "${1:-}" = --reason ]; then
     [ $# -ge 2 ] || die "--reason needs a text" 2
     reason=$(printf '%s' "$2" | tr '\000-\037\177' ' '); shift 2
   fi
-  [ $# -gt 0 ] || { echo "Usage: ask-install [--reason <short why>] <debian package>..." >&2; exit 2; }
-  check_packages "$@"
+  [ $# -gt 0 ] || { echo "Usage: $me [--reason <short why>] <$what>..." >&2; exit 2; }
+  [ "$kind" = packages ] || { local names=${*,,}; set -f; set -- $names; set +f; }
+  "check_$kind" "$@"
   [ "${#reason}" -le 200 ] || die "--reason is longer than 200 characters" 2
-  exec 9>"$ASK_DIR/lock"
+  exec 9>"$file.lock"
   flock -n 9 || die "another question is open; wait for its answer"
   id=$(cat /proc/sys/kernel/random/uuid)
   now=$(date +%s); deadline=$((now + ASK_SECONDS))
-  trap 'rm -f "$ASK"' EXIT
+  question=$file
+  trap 'rm -f "$question"' EXIT
   trap 'exit 130' INT TERM
-  jq -cn --arg id "$id" --arg reason "$reason" --argjson from "$now" --argjson to "$deadline" \
-    '{id: $id, packages: $ARGS.positional, reason: $reason, askedAt: ($from | todate), expiresAt: ($to | todate)}' \
-    --args -- "$@" > "$ASK.tmp" && mv -f "$ASK.tmp" "$ASK" || die "cannot write the question"
+  jq -cn --arg id "$id" --arg kind "$kind" --arg reason "$reason" --argjson from "$now" --argjson to "$deadline" \
+    '{id: $id, ($kind): $ARGS.positional, reason: $reason, askedAt: ($from | todate), expiresAt: ($to | todate)}' \
+    --args -- "$@" > "$file.tmp" && mv -f "$file.tmp" "$file" || die "cannot write the question"
   echo "Waiting for the user to answer in VS Code..." >&2
   while :; do
     state=$(cat "$STATE_DIR/$id" 2>/dev/null)
     case "$state" in
       installed) echo "Installed: $*"; exit 0 ;;
+      allowed)   echo "Open now: $*"; exit 0 ;;
       done)      echo "The user finished in the terminal. Check that what you need is there."; exit 0 ;;
       refused)   die "the user said no. Do not ask again; continue without it." 125 ;;
-      failed)    die "the installation failed. Check the package names (Debian $(. /etc/os-release; echo "${VERSION_CODENAME:-}"))." 1 ;;
+      failed)
+        [ "$kind" = packages ] || die "the domain could not be opened; the user sees the reason in VS Code." 1
+        die "the installation failed. Check the package names (Debian $(. /etc/os-release; echo "${VERSION_CODENAME:-}"))." 1 ;;
       started)   deadline=$((now + WORK_SECONDS)) ;;
     esac
     [ "$(date +%s)" -lt "$deadline" ] || die "no answer from the user. Continue without it and say what is missing." 125
@@ -72,30 +100,116 @@ cmd_ask() {
   done
 }
 
-cmd_status() {
-  local q=null
-  if [ -f "$ASK" ] && [ ! -L "$ASK" ]; then
-    # Written by the agent: only the known fields, checked, leave this function.
-    q=$(head -c 8192 "$ASK" | jq -c --arg id "$ID_RE" --arg pkg "$PKG_RE" '
-      select((.id | type) == "string" and (.id | test($id)))
-      | select((.packages | type) == "array" and (.packages | length) >= 1 and (.packages | length) <= 20)
-      | select(all(.packages[]; type == "string" and test($pkg)))
-      | {id, packages, reason: (.reason | tostring | .[0:200]), askedAt: (.askedAt | fromdate | todate), expiresAt: (.expiresAt | fromdate | todate)}
-      ' 2>/dev/null | head -1)
-    if [ -n "$q" ]; then
-      local id state=waiting
-      id=$(jq -r .id <<<"$q")
-      [ -f "$STATE_DIR/$id" ] && state=$(cat "$STATE_DIR/$id")
-      q=$(jq -c --arg s "$state" '. + {state: $s}' <<<"$q")
-    fi
+# .git is read-only here, so the user commits, in VS Code. The question stays open when this command
+# ends: a review can take longer than the agent may wait.
+COMMIT=$ASK_DIR/commit.json
+cmd_commit() {
+  [ "$(id -u)" != 0 ] || die "run this as user claude"
+  local usage='Usage: ask-commit --title <text> [--body <text>] [--timeout <seconds>] [<file or folder>...]
+       ask-commit --wait [--timeout <seconds>]
+Without files the commit takes all changes of the project.'
+  local title="" body="" seconds=540 wait=0 id f rel files=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --title|--body|--timeout)
+        [ $# -ge 2 ] || die "$1 needs a value" 2
+        case "$1" in --title) title=$2 ;; --body) body=$2 ;; *) seconds=$2 ;; esac
+        shift 2 ;;
+      --wait) wait=1; shift ;;
+      --) shift; break ;;
+      -h|--help) echo "$usage"; exit 0 ;;
+      -*) echo "$usage" >&2; exit 2 ;;
+      *) break ;;
+    esac
+  done
+  [[ "$seconds" =~ ^[0-9]{1,5}$ ]] && [ "$((10#$seconds))" -ge 1 ] || die "--timeout is a number of seconds, up to 99999" 2
+  seconds=$((10#$seconds))
+  if [ "$wait" = 1 ]; then
+    [ $# = 0 ] && [ -z "$title$body" ] || die "--wait takes no title, text or files" 2
+    id=$(jq -r .id "$COMMIT" 2>/dev/null)
+    [[ "$id" =~ $ID_RE ]] || die "there is no proposed commit" 2
+  else
+    [ -n "${title//[[:space:]]/}" ] || { echo "$usage" >&2; exit 2; }
+    [[ "$title" != *$'\n'* ]] && [ "${#title}" -le 200 ] || die "--title is one line of up to 200 characters" 2
+    [ "${#body}" -le 10000 ] || die "--body is longer than 10000 characters" 2
+    [ $# -le 2000 ] || die "too many files; name their folders" 2
+    for f in "$@"; do
+      rel=$(realpath -ms --relative-to=/workspace -- "$f")
+      case "$rel" in ..|../*|.git|.git/*) die "not in the project: ${f:0:200}" 2 ;; esac
+      files+=("$rel")
+    done
+    id=$(cat /proc/sys/kernel/random/uuid)
+    jq -cn --arg id "$id" --arg title "$title" --arg body "$body" \
+      '{id: $id, title: $title, body: $body, files: $ARGS.positional}' \
+      --args -- "${files[@]}" > "$COMMIT.$id" && mv -f "$COMMIT.$id" "$COMMIT" || die "cannot write the question"
   fi
-  echo "{\"schema\":1,\"request\":${q:-null}}"
+  echo "Waiting for the user to review the commit in VS Code..." >&2
+  local end=$((SECONDS + seconds))
+  while :; do
+    case "$(cat "$STATE_DIR/$id" 2>/dev/null)" in
+      committed) echo "The user committed it: $(cat "$STATE_DIR/$id.text")"; exit 0 ;;
+      changes)
+        echo "The user did not commit yet and wants changes:"; echo
+        cat "$STATE_DIR/$id.text"; echo
+        echo "Make them, then run ask-commit again."; exit 0 ;;
+      refused) die "the user does not want this commit. Do not ask again for the same changes." 125 ;;
+    esac
+    [ "$(jq -r .id "$COMMIT" 2>/dev/null)" = "$id" ] || die "a newer ask-commit replaced this one" 3
+    if [ "$SECONDS" -ge "$end" ]; then
+      echo "No answer yet. The question stays open in VS Code. To wait again: ask-commit --wait"; exit 0
+    fi
+    sleep 0.5
+  done
+}
+
+cmd_answer() {
+  need_root
+  [[ "${1:-}" =~ $ID_RE ]] || die "bad id" 2
+  case "${2:-}" in committed|changes|refused) ;; *) die "bad answer" 2 ;; esac
+  head -c 65536 > "$STATE_DIR/$1.text"
+  printf '%s' "$2" > "$STATE_DIR/$1.tmp" && mv -f "$STATE_DIR/$1.tmp" "$STATE_DIR/$1"
+}
+
+# The proposed commit, checked like the question below. The extension checks the text again.
+commit_status() {
+  local c id state=waiting
+  [ -f "$COMMIT" ] && [ ! -L "$COMMIT" ] || { echo null; return; }
+  c=$(head -c 2500000 "$COMMIT" | jq -c --arg id "$ID_RE" '
+    select((.id | type) == "string" and (.id | test($id)) and (.title | type) == "string" and (.body | type) == "string")
+    | select((.files | type) == "array" and all(.files[]; type == "string"))
+    | {id, title, body, files}' 2>/dev/null | head -1)
+  [ -n "$c" ] || { echo null; return; }
+  id=$(jq -r .id <<<"$c")
+  [ -f "$STATE_DIR/$id" ] && state=$(cat "$STATE_DIR/$id")
+  jq -c --arg s "$state" '. + {state: $s}' <<<"$c"
+}
+
+# question_status <file> <packages|domains> <pattern>: written by the agent, so only the known
+# fields, checked, leave this function.
+question_status() {
+  local q="" id state=waiting
+  if [ -f "$1" ] && [ ! -L "$1" ]; then
+    q=$(head -c 8192 "$1" | jq -c --arg id "$ID_RE" --arg kind "$2" --arg name "$3" '
+      select((.id | type) == "string" and (.id | test($id)))
+      | select((.[$kind] | type) == "array" and (.[$kind] | length) >= 1 and (.[$kind] | length) <= 20)
+      | select(all(.[$kind][]; type == "string" and test($name)))
+      | {id, ($kind): .[$kind], reason: (.reason | tostring | .[0:200]), askedAt: (.askedAt | fromdate | todate), expiresAt: (.expiresAt | fromdate | todate)}
+      ' 2>/dev/null | head -1)
+  fi
+  [ -n "$q" ] || { echo null; return; }
+  id=$(jq -r .id <<<"$q")
+  [ -f "$STATE_DIR/$id" ] && state=$(cat "$STATE_DIR/$id")
+  jq -c --arg s "$state" '. + {state: $s}' <<<"$q"
+}
+
+cmd_status() {
+  echo "{\"schema\":1,\"request\":$(question_status "$ASK" packages "$PKG_RE"),\"domain\":$(question_status "$ASK_DOMAIN" domains "$DOMAIN_RE"),\"commit\":$(commit_status)}"
 }
 
 cmd_state() {
   need_root
   [[ "${1:-}" =~ $ID_RE ]] || die "bad id" 2
-  case "${2:-}" in started|installed|done|refused|failed) ;; *) die "bad state" 2 ;; esac
+  case "${2:-}" in started|installed|done|allowed|refused|failed) ;; *) die "bad state" 2 ;; esac
   printf '%s' "$2" > "$STATE_DIR/$1.tmp" && mv -f "$STATE_DIR/$1.tmp" "$STATE_DIR/$1"
 }
 
@@ -147,13 +261,16 @@ cmd_close_shell() {
   return 0
 }
 
-if [ "$me" = ask-install ]; then cmd_ask "$@"; exit; fi
+if [ "$me" = ask-install ]; then cmd_ask packages "$@"; exit; fi
+if [ "$me" = ask-domain ]; then cmd_ask domains "$@"; exit; fi
+if [ "$me" = ask-commit ]; then cmd_commit "$@"; exit; fi
 sub="${1:-}"; [ $# -gt 0 ] && shift
 case "$sub" in
   status)  cmd_status ;;
   state)   cmd_state "$@" ;;
+  answer)  cmd_answer "$@" ;;
   install) cmd_install "$@" ;;
   shell)   cmd_shell ;;
   close-shell) cmd_close_shell ;;
-  *) echo "Usage: tools-ctl status | state <id> <state> | install <package>... | shell | close-shell" >&2; exit 2 ;;
+  *) echo "Usage: tools-ctl status | state <id> <state> | answer <id> <answer> | install <package>... | shell | close-shell" >&2; exit 2 ;;
 esac

@@ -20,10 +20,10 @@ export function panel(
   );
   const w = p.webview,
     nonce = randomBytes(16).toString('hex');
-  // The full tab shows the dock too, on its Overview page.
-  const scripts = id === 'images' ? [script, 'dock'] : [script];
+  // The puddibox page builds its "Now" tab from the parts that the side bar uses too.
+  const scripts = id === 'images' ? ['shared', 'now', script] : [script];
   const url = (f: string) => w.asWebviewUri(vscode.Uri.joinPath(media, f));
-  w.html = `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-${nonce}'; style-src ${w.cspSource}; img-src blob: data:; connect-src 'none'; frame-src 'none'"><link rel="stylesheet" href="${url('studio.css')}"></head><body data-dock-css="${url('dock.css')}">${body}${scripts.map((f) => `<script nonce="${nonce}" type="module" src="${url(f + '.js')}"></script>`).join('')}</body></html>`;
+  w.html = `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-${nonce}'; style-src ${w.cspSource}; img-src blob: data:; connect-src 'none'; frame-src 'none'"><link rel="stylesheet" href="${url('base.css')}"><link rel="stylesheet" href="${url('studio.css')}"></head><body>${body}${scripts.map((f) => `<script nonce="${nonce}" type="module" src="${url(f + '.js')}"></script>`).join('')}</body></html>`;
   return p;
 }
 export function liveView(ctx: vscode.ExtensionContext, agent: string) {

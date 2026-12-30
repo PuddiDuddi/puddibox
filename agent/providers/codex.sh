@@ -21,8 +21,13 @@ case "$1" in
     # (bubblewrap) needs user namespaces, which the agent does not get here. Without it Codex does not
     # ask before commands ("asks": false in codex.json).
     mkdir -p /etc/codex
+    # Web search of Codex runs at OpenAI. A requirement, unlike a setting, cannot be
+    # overridden by the config.toml of the user or by arguments.
+    web=${PUDDIBOX_WEB_TOOLS:-0}
+    [ "$web" = 1 ] || echo 'allowed_web_search_modes = ["disabled"]' > /etc/codex/requirements.toml
     {
       echo 'model_provider = "puddibox"'
+      [ "$web" = 1 ] || echo 'web_search = "disabled"'
       echo 'sandbox_mode = "danger-full-access"'
       echo 'approval_policy = "on-request"'
       echo 'check_for_update_on_startup = false'

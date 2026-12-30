@@ -1,8 +1,9 @@
+import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { STANDARD_IMAGE, editAgentImage, getAgentImage, imageOfFile, imageRef } from './agentImage';
 import { getExtraDomains, registerAllowlist } from './allowlist';
-import { isDockVisible, refreshDock } from './dock/view';
+import { anyScreenVisible, refreshDock } from './dock/view';
 import { access,getWsbMode } from './wsbMode';
 import { isInternetOpen, setInternet } from './internet';
 import { sessionName } from './names';
@@ -12,6 +13,8 @@ import { applyLive } from './liveAllowlist';
 import { closePreview, openPreview, previewPort, registerPreview } from './preview';
 import { currentProjectPath, getProjectStatus, launcherPath } from './launcher';
 import { runLauncher } from './terminal';
+import { stopKeyWatch, watchKey } from './keys';
+import { awaitSession, beginStart, endStart, sessionsRunning } from './starting';
 import { SessionInfo, SessionWatcher } from './types';
 import { runWslc } from './wslc';
 
@@ -50,7 +53,7 @@ async function confirmLauncherSafe(watcher: SessionWatcher, project: string): Pr
   return pick === 'Start anyway';
 }
 
-type Kind = 'normal' | 'bypass' | 'shell';
+type Kind = 'normal' | 'bypass' | 'shell' | 'continue' | 'resume';
 
 async function start(ctx: vscode.ExtensionContext, watcher: SessionWatcher, kind: Kind): Promise<void> {
   const project = currentProjectPath();
@@ -58,6 +61,31 @@ async function start(ctx: vscode.ExtensionContext, watcher: SessionWatcher, kind
     void vscode.window.showErrorMessage('puddibox: open a local folder first.');
     return;
   }
+  if (!beginStart(project)) {
+    void vscode.window.showInformationMessage('puddibox: a session of this project is already starting.');
+    return;
+  }
+  refreshDock();
+  let waiting = false;
+  try {
+    waiting = await launchSession(ctx, watcher, project, kind);
+  } finally {
+    if (!waiting) {
+      endStart(project);
+      refreshDock();
+    }
+  }
+}
+
+/** A second terminal in the running sandbox. Older launchers refuse any second start. */
+async function attachShell(ctx: vscode.ExtensionContext, watcher: SessionWatcher, project: string, id: string, name: string): Promise<void> {
+  if (!(await confirmLauncherSafe(watcher, project))) return;
+  // Without the project: "Show terminal" stays with the terminal of the session.
+  await runLauncher(['-Path', project, '-Shell'], `Sandbox shell: ${sessionName(ctx, id, name)}`);
+}
+
+/** True when a new session was launched and its container is still to come. */
+async function launchSession(ctx: vscode.ExtensionContext, watcher: SessionWatcher, project: string, kind: Kind): Promise<boolean> {
   const name = folderName(project);
   if (kind === 'bypass') {
     const pick = await vscode.window.showWarningMessage(
@@ -65,23 +93,30 @@ async function start(ctx: vscode.ExtensionContext, watcher: SessionWatcher, kind
       { modal: true },
       'Start in bypass'
     );
-    if (pick !== 'Start in bypass') return;
+    if (pick !== 'Start in bypass') return false;
   }
-  if (kind !== 'shell') {
-    const running = await runningSessionFor(watcher, project);
-    if (running) {
-      const pick = await vscode.window.showInformationMessage(
-        `A sandbox for "${name}" is already running. The launcher allows only one agent per project.`,
-        'Open shell'
-      );
-      if (pick === 'Open shell') await start(ctx, watcher, 'shell');
-      return;
+  const running = await runningSessionFor(watcher, project);
+  if (running) {
+    const now = await getProjectStatus(project);
+    const canAttach = !!now?.features?.includes('attachShell');
+    if (kind === 'shell') {
+      if (canAttach) await attachShell(ctx, watcher, project, running.id, name);
+      else void vscode.window.showInformationMessage(`A sandbox for "${name}" is already running, and this launcher cannot open a shell in it. Update puddibox, or stop the session first.`);
+      return false;
     }
+    const pick = await vscode.window.showInformationMessage(
+      `A sandbox for "${name}" is already running. The launcher allows only one agent per project.`,
+      ...(canAttach ? ['Open shell'] : [])
+    );
+    if (pick === 'Open shell') await attachShell(ctx, watcher, project, running.id, name);
+    return false;
   }
-  if (!(await confirmLauncherSafe(watcher, project))) return;
+  if (!(await confirmLauncherSafe(watcher, project))) return false;
   const args = ['-Path', project];
   if (kind === 'bypass') args.push('-Bypass');
   if (kind === 'shell') args.push('-Shell');
+  if (kind === 'continue') args.push('-Continue');
+  if (kind === 'resume') args.push('-Resume');
   let st = await getProjectStatus(project);
   // The key may have been stored in a terminal since the last read.
   if (st?.providers && kind !== 'shell' && !st.tokenStored) st = await getProjectStatus(project, true);
@@ -89,7 +124,7 @@ async function start(ctx: vscode.ExtensionContext, watcher: SessionWatcher, kind
     const p = chosenProvider(st);
     const pick = await vscode.window.showInformationMessage(`${p?.name ?? 'The agent'} needs a token or an API key first. It is kept in Windows Credential Manager, and the sandbox never gets it.`, 'Store it');
     if (pick) await vscode.commands.executeCommand('puddibox.setToken');
-    return;
+    return false;
   }
   if (st) grantDomains(ctx, project, st.id, getAgentImage(ctx, project));
   const extra = st ? getExtraDomains(ctx, project, st.id) : [];
@@ -105,7 +140,21 @@ async function start(ctx: vscode.ExtensionContext, watcher: SessionWatcher, kind
   const shown = st ? sessionName(ctx, st.id, name) : name;
   const agent = st ? agentName(st, st.provider ?? 'claude') : 'Agent';
   const title = kind === 'bypass' ? `${agent} (bypass): ${shown}` : kind === 'shell' ? `Sandbox shell: ${shown}` : `${agent}: ${shown}`;
-  await runLauncher(args, title, kind === 'shell' ? undefined : project);
+  const launched = await runLauncher(args, title, kind === 'shell' ? undefined : project);
+  if (!launched) return false;
+  // Closing this terminal much later must not end the wait of a newer start.
+  let closed: vscode.Disposable | undefined;
+  awaitSession(project, st?.containers.agent, () => {
+    closed?.dispose();
+    refreshDock();
+  });
+  if (launched.terminal) {
+    // The session ended or failed before its container was seen.
+    closed = vscode.window.onDidCloseTerminal((t) => {
+      if (t === launched.terminal) endStart(project);
+    });
+  }
+  return true;
 }
 
 function isSessionInfo(o: unknown): o is SessionInfo {
@@ -196,6 +245,14 @@ async function switchInternet(ctx: vscode.ExtensionContext, watcher: SessionWatc
     return;
   }
   const open = value ?? !(await isInternetOpen(s));
+  if (open) {
+    const ok = await vscode.window.showWarningMessage(
+      'Allow all sites for this session?',
+      { modal: true, detail: 'The sandbox can then reach every public website, so a malicious page could make the agent send your code out. Your local network stays blocked. New sessions start with the allowlist again.' },
+      'Allow all sites'
+    );
+    if (ok !== 'Allow all sites') return;
+  }
   const error = await vscode.window.withProgress(
     { location: vscode.ProgressLocation.Window, title: open ? 'puddibox: opening the internet' : 'puddibox: closing the internet' },
     () => setInternet(s, open, getExtraDomains(ctx, project, s.id)));
@@ -216,6 +273,9 @@ export function registerCommands(ctx: vscode.ExtensionContext, watcher: SessionW
   reg('puddibox.start', () => start(ctx, watcher, 'normal'));
   reg('puddibox.startBypass', () => start(ctx, watcher, 'bypass'));
   reg('puddibox.shell', () => start(ctx, watcher, 'shell'));
+  // Internal, for the page and the dock: the last conversation, or one that the user picks.
+  reg('puddibox.continue', () => start(ctx, watcher, 'continue'));
+  reg('puddibox.resume', () => start(ctx, watcher, 'resume'));
   reg('puddibox.stop', (arg) => stop(watcher, arg));
   reg('puddibox.showSessions', () => showSessions(watcher));
   reg('puddibox.refresh', async () => {
@@ -224,16 +284,17 @@ export function registerCommands(ctx: vscode.ExtensionContext, watcher: SessionW
     if (p) await getProjectStatus(p, true);
     refreshDock(true); // lists the images again too
   });
-  reg('puddibox.setToken', () => runLauncher(['-SetToken'], 'puddibox: store key'));
+  const keyProject = (): string => currentProjectPath() || os.homedir();
+  reg('puddibox.setToken', () => watchKey(keyProject(), true, () => runLauncher(['-SetToken'], 'puddibox: store key')));
   reg('puddibox.removeToken', async () => {
     const pick = await vscode.window.showWarningMessage(
       'Remove the stored key of the chosen agent? No session can start without one.',
       { modal: true },
       'Remove'
     );
-    if (pick === 'Remove') await runLauncher(['-RemoveToken'], 'puddibox: remove token');
+    if (pick === 'Remove') await watchKey(keyProject(), false, () => runLauncher(['-RemoveToken'], 'puddibox: remove token'));
   });
-  reg('puddibox.rebuildImages',async()=>{await vscode.commands.executeCommand('puddibox.images')});
+  reg('puddibox.rebuildImages',async()=>{await vscode.commands.executeCommand('puddibox.images','buildImages')});
   reg('puddibox.updateImages', () => vscode.commands.executeCommand('puddibox.images', 'updateImages'));
   reg('puddibox.editAllowlist', () => vscode.commands.executeCommand('puddibox.images', 'network'));
   reg('puddibox.editImage', async () => {
@@ -249,9 +310,19 @@ export function registerCommands(ctx: vscode.ExtensionContext, watcher: SessionW
     else if (previewPort(s.id)) await closePreview();
     else await openPreview(s, watcher);
   });
+  // Internal, for the dock: always opens (again), never toggles.
+  reg('puddibox.openBrowser', async (port) => {
+    const project = currentProjectPath();
+    const s = project ? await runningSessionFor(watcher, project) : undefined;
+    if (s && typeof port === 'number') await openPreview(s, watcher, port);
+  });
+  ctx.subscriptions.push(
+    watcher.onDidChange((list) => sessionsRunning(list.filter((s) => s.running).map((s) => s.agentContainer))),
+    { dispose: stopKeyWatch },
+  );
   registerPreview(ctx, watcher, async () => {
     const project = currentProjectPath();
-    return project && isDockVisible() ? runningSessionFor(watcher, project) : undefined;
+    return project && anyScreenVisible() ? runningSessionFor(watcher, project) : undefined;
   }, () => refreshDock());
   reg('puddibox.newImage',async()=>{await vscode.commands.executeCommand('puddibox.images','createImage')});
   // One at a time, so that the last save wins.

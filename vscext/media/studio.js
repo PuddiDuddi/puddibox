@@ -1,24 +1,32 @@
+// The puddibox page: tabs Now, Network, Image and Settings. "Now" and the header come from now.js
+// (the same state as the side bar), the other tabs from studio.ts. Text from outside is set with
+// textContent only.
 const api = acquireVsCodeApi(),
   root = document.querySelector('#studio');
 const send = (action, arg) => api.postMessage({ action, arg });
 const win = (kind, arg) => api.postMessage({ action: 'win', kind, arg });
+const setting = (kind, arg) => api.postMessage({ action: 'settings', kind, arg });
+/** An action of the side bar, such as 'start' or 'setWsbMode'. */
+const act = (action, arg) => api.postMessage({ dock: { type: 'action', action, arg } });
 function h(tag, ...parts) {
   const [type, ...classes] = tag.split('.'),
-    el = document.createElement(type);
-  el.className = classes.join(' ');
-  for (const x of parts.flat())
-    if (x != null && x !== false) el.append(x instanceof Node ? x : document.createTextNode(String(x)));
+    el = document.createElement(type || 'div');
+  el.className = classes.filter(Boolean).join(' ');
+  for (const x of parts.flat(3))
+    if (x != null && x !== false && x !== '') el.append(x instanceof Node ? x : document.createTextNode(String(x)));
   return el;
 }
 const btn = (label, fn, cls = '', disabled = false) => {
-  const b = h('button.' + cls, label);
+  const b = h('button' + (cls ? '.' + cls.split(' ').join('.') : ''), label);
+  b.type = 'button';
   b.disabled = disabled;
   b.onclick = fn;
   return b;
 };
-const space = () => h('i'),
+const space = () => h('i.grow'),
   row = (...a) => h('div.row', ...a),
   hint = (t) => h('p.hint', t);
+const { head, block, tail } = pb;
 const few = (list) => (list.length > 6 ? list.slice(0, 5).join(', ') + ' and ' + (list.length - 5) + ' more' : list.join(', '));
 /** Redraws the chips of a long field without a jump: at the end after adding, else where the user was. */
 function redraw(field, input, items) {
@@ -29,10 +37,10 @@ function redraw(field, input, items) {
 }
 const label = (n) => (n === 'local' ? 'Standard' : n);
 let s,
-  page = 'overview',
+  page = 'now',
   prefs,
   net,
-  domains,
+  netNote,
   verdicts = {},
   said = '',
   onChecked,
@@ -40,6 +48,7 @@ let s,
   findTimer,
   domainDraft = '',
   savingDomains = false,
+  savingWeb = false,
   maxed = false,
   build,
   dates = {},
@@ -58,141 +67,200 @@ let tools = [],
   progress = '',
   received = false,
   checking = false;
-function render() {
-  if (!s) return;
-  const header = h(
-    'header',
-    h('strong', '⬡　puddibox'),
-    btn('Overview', () => go('overview'), page === 'overview' ? 'on' : ''),
-    btn('Images', () => go('images'), page === 'images' ? 'on' : ''),
-    btn('Windows tools', showWindows, page === 'windows' ? 'on' : ''),
-    btn('Network', () => go('network'), page === 'network' ? 'on' : ''),
-    btn('Settings', () => go('settings'), page === 'settings' ? 'on' : ''),
+
+const headerBox = h('header.top'),
+  bannerBox = h('div.banners'),
+  bodyBox = h('div.body');
+root.replaceChildren(headerBox, bannerBox, bodyBox);
+pb.root = root;
+
+const TABS = [['now', 'Now'], ['network', 'Network'], ['image', 'Image'], ['settings', 'Settings']];
+function renderHead() {
+  const v = pbNow.header();
+  const menuOpen = !!headerBox.querySelector('.menu[open]');
+  const title = h('h1.cut', v.name);
+  title.title = v.path || v.name;
+  headerBox.replaceChildren(
+    title,
+    v.state ? h('span.state.cut.' + v.state.cls, v.state.text) : '',
+    h(
+      'nav',
+      TABS.map(([key, text]) =>
+        btn([text, key === 'network' && v.blocked ? h('b', String(v.blocked)) : ''], () => go(key), 'tab' + (page === key ? ' on' : '')),
+      ),
+    ),
     space(),
-    btn(maxed ? 'Restore ↙' : 'Maximize ↗', () => send('maximize'), 'link'),
+    h('div.row.actions', v.actions, btn(maxed ? 'Restore ↙' : 'Maximize ↗', () => send('maximize'), 'link quiet')),
   );
-  root.replaceChildren(header);
-  if (error)
-    root.append(
-      h(
+  if (menuOpen) headerBox.querySelector('.menu')?.setAttribute('open', '');
+  const note = error
+    ? h(
         'div.error',
-        error,
+        h('p.grow', error),
         btn('×', () => {
           error = '';
           render();
-        }),
-      ),
-    );
-  if (page === 'overview') root.append(h('section', overview));
-  else if (page === 'settings') renderSettings();
-  else if (page === 'windows') renderWindows();
+        }, 'link'),
+      )
+    : '';
+  bannerBox.replaceChildren(...pbNow.banners(), note);
+  pb.tick();
+}
+/** Redraws the tab. Each column keeps its place; the diff starts at the top for another file. */
+function renderBody() {
+  const places = new Map();
+  const key = (e) => e.dataset.col + (e.dataset.col === 'view' ? e.querySelector('.bar .tail')?.title || '' : '');
+  for (const e of bodyBox.querySelectorAll('[data-col]')) places.set(key(e), e.scrollTop);
+  // A redraw keeps the cursor in the search and the domain field.
+  const typing = ['add', 'search'].find((c) => document.activeElement?.classList.contains(c));
+  if (page === 'now') bodyBox.replaceChildren(pbNow.body());
   else if (page === 'network') renderNetwork();
+  else if (page === 'settings') renderSettings();
   else linux();
+  for (const e of bodyBox.querySelectorAll('[data-col]')) e.scrollTop = places.get(key(e)) || 0;
+  if (typing) bodyBox.querySelector('input.' + typing)?.focus({ preventScroll: true });
+  pb.tick();
 }
+function render() {
+  renderHead();
+  renderBody();
+}
+pb.redraw = render;
 function go(p) {
-  page = p;
+  const windows = p === 'windows';
+  page = windows ? 'settings' : p;
   error = '';
+  bodyBox.replaceChildren();
   render();
-  if (p === 'windows' && s?.available) win('list');
-  if (p === 'network') send('network');
-  if (p === 'settings') setting('load');
+  if (page === 'now') pbNow.select();
+  if (page === 'network') send('network');
+  if (page === 'settings') {
+    setting('load');
+    if (s?.available) win('list');
+    if (windows) document.querySelector('#wintools')?.scrollIntoView();
+  }
 }
-// Overview is the dock itself, drawn by dock.js in its own style scope.
-const overview = document.createElement('div');
-{
-  const shadow = overview.attachShadow({ mode: 'open' }),
-    css = document.createElement('link'),
-    main = document.createElement('main');
-  css.rel = 'stylesheet';
-  css.href = document.body.dataset.dockCss || '';
-  main.id = 'root';
-  shadow.append(css, main);
-  window.dockHost = {
-    root: main,
-    api: {
-      postMessage: (dock) => api.postMessage({ dock }),
-      getState: () => ({ open: ['windows', 'image', 'allow', 'token'] }),
-      setState() {},
-    },
-  };
-}
-const setting = (kind, arg) => api.postMessage({ action: 'settings', kind, arg });
-function renderSettings() {
-  const form = h('div.form', h('h2', 'Settings'));
-  root.append(h('section', form));
-  if (!prefs) {
-    form.append(hint('Loading…'));
+pbNow.go = go;
+
+/** The part of the session state that a tab draws; only a change of it redraws the tab. */
+const slices = {};
+function dockChanged(kind) {
+  if (kind === 'diff') {
+    if (page === 'now') renderBody();
     return;
   }
-  if (prefs.note) form.append(h('p.' + (prefs.note.ok ? 'ok' : 'danger'), prefs.note.text));
-  const size = prefs.storageSize ? ' · ' + (prefs.storageSize / 1073741824).toFixed(1) + ' GB' : '';
-  const folder = (name, dir, about, ...buttons) =>
-    h('div.entry', h('div.name', h('b', name), h('code', dir || 'Unknown'), h('small', about)), ...buttons);
-  const choice = (name, about, key, options) => {
-    const list = h('select', ...options.map(([v, text], i) => Object.assign(h('option', text), { value: i, selected: prefs.options[key] === v })));
-    list.setAttribute('aria-label', name);
-    list.onchange = () => setting('option', { name: key, value: options[list.value][0] });
-    return h('div.entry', h('div.name', h('b', name), h('small', about)), list);
-  };
-  function agentChoice() {
-    const list = h('select', ...prefs.providers.map((p) => Object.assign(h('option', p.name + (p.tokenStored ? '' : ' (no key)')), { value: p.id, selected: p.id === prefs.provider })));
-    list.setAttribute('aria-label', 'Program');
-    list.onchange = () => setting('provider', list.value);
-    return h('div.entry', h('div.name', h('b', 'Program'), h('small', 'Runs in every new session. The first time, the images are rebuilt with it.' + (prefs.providers.find((p) => p.id === prefs.provider)?.asks === false ? ' It does not ask before it runs commands; the container is what keeps them away from Windows.' : ''))), list);
+  const v = pbNow.state;
+  if (v) {
+    document.body.classList.remove('theme-atrament', 'theme-vscode');
+    document.body.classList.add('theme-' + (v.theme === 'vscode' ? 'vscode' : 'atrament'));
   }
-  form.append(
-    h('h3', 'Agent'),
-    prefs.providers ? agentChoice() : '',
+  renderHead();
+  if (page === 'now') return renderBody();
+  if (!v || (page !== 'network' && page !== 'settings')) return;
+  const slice = JSON.stringify(page === 'network' ? [v.net, v.domains, v.api] : [v.windowsSandbox, v.volumes, v.project, pbNow.questions.denied]);
+  if (slices[page] === slice) return;
+  const at = document.activeElement;
+  if (at && ['INPUT', 'SELECT'].includes(at.tagName) && page === 'settings') return;
+  slices[page] = slice;
+  renderBody();
+}
+pbNow.changed = dockChanged;
+// ---- Settings -------------------------------------------------------------------------
+
+/** A setting: what it is on the left, its controls on the right. */
+const field = (name, about, ...controls) => h('div.field', h('div.name', h('b', name), about ? h('small', about) : ''), h('div.row', ...controls));
+const column = (id, ...kids) => {
+  const c = h('section.col.' + id, ...kids);
+  c.dataset.col = id;
+  return c;
+};
+
+function selectOf(name, options, current, change) {
+  const list = h('select', ...options.map(([v, text], i) => Object.assign(h('option', text), { value: i, selected: current === v })));
+  list.setAttribute('aria-label', name);
+  list.onchange = () => {
+    list.blur();
+    change(options[list.value][0]);
+  };
+  return list;
+}
+
+function allProjects() {
+  if (!prefs) return [head('All projects'), block(hint('Loading…'))];
+  const size = prefs.storageSize ? ' · ' + (prefs.storageSize / 1073741824).toFixed(1) + ' GB' : '';
+  const choice = (name, about, key, options) =>
+    field(name, about, selectOf(name, options, prefs.options[key], (value) => setting('option', { name: key, value })));
+  const chosen = prefs.providers?.find((p) => p.id === prefs.provider);
+  const folder = (name, dir, about, ...buttons) => field(name, [h('code', dir || 'Unknown'), h('br'), about], ...buttons);
+  return [
+    head('All projects'),
     h(
-      'div.entry',
-      h(
-        'div.name',
-        h('b', 'Token or API key'),
-        h('small', prefs.token ? 'Stored in Windows Credential Manager, used by all projects. The sandbox never gets it.' : 'Not stored. A session cannot start without one.'),
+      'div.fields',
+      prefs.note ? h('p.' + (prefs.note.ok ? 'ok' : 'danger'), prefs.note.text) : '',
+      prefs.providers
+        ? field(
+            'Agent',
+            'Runs in every new session. The first time, the images are rebuilt with it.' +
+              (chosen?.asks === false ? ' It does not ask before it runs commands; the container is what keeps them away from Windows.' : ''),
+            selectOf('Program', prefs.providers.map((p) => [p.id, p.name + (p.tokenStored ? '' : ' (no key)')]), prefs.provider, (id) => setting('provider', id)),
+          )
+        : '',
+      field(
+        'Key',
+        prefs.token ? 'Stored in Windows Credential Manager, used by all projects. The sandbox never gets it.' : 'Not stored. A session cannot start without one.',
+        btn(prefs.token ? 'Replace' : 'Store key', () => setting('setToken')),
+        prefs.token ? btn('Remove', () => setting('removeToken'), 'link danger') : '',
       ),
-      prefs.token && btn('Remove', () => setting('removeToken'), 'danger'),
-      btn(prefs.token ? 'Replace' : 'Store key', () => setting('setToken')),
+      choice('Sessions open in', 'Where the agent runs on your screen.', 'terminal', [['windowsTerminal', 'Windows Terminal'], ['integrated', 'VS Code terminal']]),
+      choice('Colours', 'Of the side bar and this page.', 'dock.theme', [['atrament', 'puddibox'], ['vscode', 'Follow VS Code']]),
+      (prefs.provider || 'claude') !== 'claude' ? '' : choice('Subscription usage', 'Shown in the status bar.', 'usage.enabled', [[true, 'Show'], [false, 'Hide']]),
     ),
-    h('h3', 'Folders'),
-    folder(
-      'Images and containers',
-      prefs.storage,
-      'Built images, logins and chat history. A setting of wslc, shared by all its containers' + size + '.',
-      btn('Open', () => setting('open', 'storage'), 'link'),
-      btn('Change…', () => setting('storage')),
+    head('Folders'),
+    h(
+      'div.fields',
+      folder('Images and containers', prefs.storage, 'Built images, logins and chat history. A setting of wslc, shared by all its containers' + size + '.',
+        btn('Change…', () => setting('storage')), btn('Open', () => setting('open', 'storage'), 'link')),
+      folder('puddibox data', prefs.data, 'Reports, allowlists and Windows tools.',
+        btn('Change…', () => setting('data')), btn('Open', () => setting('open', 'data'), 'link')),
+      folder('Image recipes', prefs.images, 'One Dockerfile per image, next to the launcher.',
+        btn('Launcher path…', () => setting('launcher')), btn('Open', () => setting('open', 'images'), 'link')),
     ),
-    folder(
-      'puddibox data',
-      prefs.data,
-      'Reports, allowlists and Windows tools.',
-      btn('Open', () => setting('open', 'data'), 'link'),
-      btn('Change…', () => setting('data')),
-    ),
-    folder(
-      'Image recipes',
-      prefs.images,
-      'One Dockerfile per image, next to the launcher.',
-      btn('Open', () => setting('open', 'images'), 'link'),
-      btn('Launcher path…', () => setting('launcher')),
-    ),
-    h('h3', 'Look and behaviour'),
-    choice('Sessions open in', 'Where the agent runs on your screen.', 'terminal', [
-      ['windowsTerminal', 'Windows Terminal'],
-      ['integrated', 'VS Code terminal'],
-    ]),
-    choice('Dock colours', 'The side bar panel only.', 'dock.theme', [
-      ['atrament', 'puddibox'],
-      ['vscode', 'VS Code theme'],
-    ]),
-    (prefs.provider || 'claude') !== 'claude' ? '' : choice('Subscription usage', 'Shown in the status bar.', 'usage.enabled', [
-      [true, 'Show'],
-      [false, 'Hide'],
-    ]),
-  );
+  ];
 }
-function showWindows() {
-  go('windows');
+
+const VOLUMES = {
+  config: ['Conversations and settings', 'The agent settings and conversation history of this project.'],
+  venv: ['Python environment', 'The Linux .venv of this project.'],
+  uvCache: ['uv cache', 'Downloaded Python packages of this project.'],
+};
+function thisProject() {
+  const v = pbNow.state;
+  if (!v?.project) return [];
+  return [
+    head('This project: ' + v.project.name),
+    h(
+      'div.fields',
+      field('Name', 'Shown for this project and in window titles.', h('span.cut', v.project.name), btn('Rename…', () => act('rename'))),
+      v.windowsSandbox ? h('div.wsb', pbNow.windowsControls(v, true), hint('Applies to the next session.')) : '',
+      v.volumes.map((x) =>
+        field(VOLUMES[x.kind][0], [VOLUMES[x.kind][1], ' ', h('code', x.name)],
+          x.removable ? btn('Delete…', () => act('removeVolume', x.kind), 'link danger') : h('span.muted', 'in use')),
+      ),
+    ),
+  ];
 }
+
+function renderSettings() {
+  const tools = column('windows');
+  tools.id = 'wintools';
+  renderWindows(tools);
+  const cols = h('div.cols.settings', column('all', allProjects()), column('project', thisProject()), tools);
+  // In a narrow window the three parts are one page that scrolls.
+  cols.dataset.col = 'settings';
+  bodyBox.replaceChildren(cols);
+}
+// ---- Network --------------------------------------------------------------------------
+
 const domainRe = /^\.?(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
 /** Accepts pasted addresses: https://user@Example.com:443/path -> example.com, *.example.com -> .example.com */
 function toDomains(text) {
@@ -211,154 +279,213 @@ function toDomains(text) {
     )
     .filter(Boolean);
 }
-function renderNetwork() {
-  const form = h('div.form');
-  root.append(h('section', form));
-  if (!net) {
-    form.append(hint('Loading…'));
-    return;
+/** A .example.com entry covers the hosts below it. */
+const covers = (list, d) => list.some((x) => x === d || (x.startsWith('.') && ('.' + d).endsWith(x)));
+/** Writes the list at once; the running session gets it too. */
+function saveList(domains) {
+  savingDomains = true;
+  netNote = undefined;
+  send('saveDomains', { before: net.domains, domains });
+  renderBody();
+}
+function addDomains(text) {
+  const found = toDomains(text);
+  if (!found.length) return;
+  const bad = found.filter((d) => !domainRe.test(d));
+  if (bad.length) {
+    netNote = { ok: false, text: 'Not a domain: ' + few(bad) };
+    return renderBody();
   }
-  if (!net.project) {
-    form.append(hint(net.failed ? 'The launcher status could not be read. See the dock.' : 'Open a local project first.'));
-    return;
+  const next = [...new Set([...net.domains, ...found])];
+  if (next.length === net.domains.length) {
+    domainDraft = '';
+    netNote = { ok: true, text: 'Already in the list.' };
+    return renderBody();
   }
-  domains ??= [...net.domains];
-  const same = () => !domainDraft.trim() && JSON.stringify(domains) === JSON.stringify(net.domains);
-  form.append(row(h('h2', 'Network'), space(), h('span.hint', net.project)));
-  if (net.running)
-    form.append(
-      net.internet
-        ? row(
-            h('span.danger', 'All public sites are open in this session. The list below is not in use.'),
-            space(),
-            btn('Back to allowlist', () => send('internet', false), '', savingDomains),
-          )
-        : row(
-            hint('The session reaches only the domains below.'),
-            space(),
-            net.internet === false && btn('Allow all sites', () => send('internet', true), 'orange', savingDomains),
-          ),
+  saveList(next);
+}
+
+function domainRows() {
+  const v = pbNow.state;
+  const live = v?.net && v.project?.id === net.id ? v.net : undefined;
+  const requests = (d) =>
+    live ? String(live.requests.filter(([name]) => covers([d], name)).reduce((n, [, c]) => n + c, 0)) : '';
+  const line = (domain, status, count, from, action) =>
+    h('div.domain', tail(domain, 'mono'), status, h('span.requests', count), h('span.from.cut.muted', from), h('span.does', action));
+  const blocked = (live?.blocked || []).filter((b) => !covers(net.domains, b.domain));
+  const session = live ? (v.domains || []).filter((d) => d.note === 'session').map((d) => d.name) : [];
+  const from = (d) => (net.kits?.[d] ? net.kits[d] + ' kit' : 'project');
+  return [
+    ...pb.limited('blockedRows', blocked, 30, (b) =>
+      line(b.domain, h('span.danger', 'Blocked'), String(b.count), 'this session', btn('Allow', () => act('allowDomain', b.domain))),
+    ),
+    ...session.map((d) =>
+      line(d, h('span.ok', 'Allowed'), requests(d), 'this session', btn('Close', () => act('closeDomain', d), 'link quiet')),
+    ),
+    ...pb.limited('domains', net.domains, 50, (d) =>
+      line(d, h('span.ok', 'Allowed'), requests(d), from(d), btn('Remove', () => saveList(net.domains.filter((x) => x !== d)), 'link quiet', savingDomains)),
+    ),
+    !blocked.length && !net.domains.length && !session.length ? h('p.empty.muted', 'No domain is open. The agent reaches only its own API.') : '',
+  ];
+}
+
+const short = (n) => (n < 1000 ? String(n) : n < 999500 ? (n / 1000).toFixed(n < 99500 ? 1 : 0) + 'k' : (n / 1e6).toFixed(1) + 'M');
+const percent = (part, all) => (all ? Math.round((100 * part) / all) + '%' : '');
+
+/** What the agent sent to its own API in this session. The counts come from the API proxy. */
+function apiRequests() {
+  const v = pbNow.state;
+  const api = v?.project?.id === net.id ? v.api : undefined;
+  if (!api) return '';
+  const cell = (cls, text) => h('span.' + cls, text ?? '');
+  const tokens = (n) => (n === undefined ? '' : short(n));
+  const line = (r) => {
+    const failed = r.error || !(r.status < 400);
+    const what = !r.sent ? 'Refused' : String(r.status ?? 'No answer');
+    const row = h(
+      'div.call',
+      cell('muted', new Date(r.at).toTimeString().slice(0, 8)),
+      h('span.cut.mono', r.model || r.path),
+      h('span.cut.' + (failed ? 'danger' : 'ok'), what + (r.error ? ' ' + r.error : '')),
+      cell('num', tokens(r.in)),
+      cell('num.muted', percent(r.cached, r.in)),
+      cell('num', tokens(r.out)),
+      cell('num.muted', (r.ms / 1000).toFixed(1) + ' s'),
     );
-  const field = h('div.chips'),
-    count = h('span'),
-    input = h('input');
-  input.placeholder = '+ Type or paste a domain';
-  input.value = domainDraft;
-  input.disabled = savingDomains;
-  const save = btn(savingDomains ? 'Saving…' : 'Save', submit, 'primary');
-  const result = h('span.' + (net.saved?.ok ? 'ok' : 'danger'), net.saved?.text || '');
-  const sets = h('div.sets'),
-    notes = h('div.notes');
-  /** A .example.com entry covers the hosts below it. */
-  const covered = (d) => domains.some((x) => x === d || (x.startsWith('.') && ('.' + d).endsWith(x)));
-  const isOn = (t) => t.domains.every(covered);
-  function toggleSet(t) {
-    if (isOn(t)) {
-      // Domains that another switched-on template needs stay.
-      const keep = net.templates.filter((o) => o !== t && isOn(o)).flatMap((o) => o.domains);
-      const exact = t.domains.filter((d) => domains.includes(d));
-      const own = exact.filter((d) => !keep.includes(d));
-      if (!own.length) {
-        result.className = 'hint';
-        result.textContent = exact.length ? 'Another template that is on uses the same domains.' : 'A wider entry in the list covers these domains.';
-        return;
-      }
-      domains = domains.filter((d) => !own.includes(d));
-    } else domains.push(...t.domains.filter((d) => !covered(d)));
-    result.textContent = '';
-    sync();
+    row.title = [r.path, r.error, r.removed?.length ? 'Taken out by puddibox: ' + r.removed.join(', ') : ''].filter(Boolean).join('\n');
+    return row;
+  };
+  const t = api.sum;
+  const sums = t.in || t.out ? ' · ' + short(t.in) + ' in' + (t.cached ? ' (' + percent(t.cached, t.in) + ' cached)' : '') + ' · ' + short(t.out) + ' out' : '';
+  return [
+    head('API requests', t.n ? t.n + sums : 'none yet', 'wide'),
+    api.rows.length
+      ? h('div.call.titles', h('span', 'TIME'), h('span', 'MODEL'), h('span', 'STATUS'), cell('num', 'IN'), cell('num', 'CACHED'), cell('num', 'OUT'), cell('num', 'TOOK'))
+      : '',
+    pb.limited('calls', api.rows, 10, line),
+  ];
+}
+
+function templateSets() {
+  const all = net.templates || [];
+  if (!all.length) return [];
+  const isOn = (t) => t.domains.every((d) => covers(net.domains, d));
+  function toggle(t) {
+    if (!isOn(t)) return saveList([...net.domains, ...t.domains.filter((d) => !covers(net.domains, d))]);
+    // Domains that another switched-on template needs stay.
+    const keep = all.filter((o) => o !== t && isOn(o)).flatMap((o) => o.domains);
+    const exact = t.domains.filter((d) => net.domains.includes(d));
+    const own = exact.filter((d) => !keep.includes(d));
+    if (!own.length) {
+      netNote = { ok: true, text: exact.length ? 'Another set that is on uses the same domains.' : 'A wider entry in the list covers these domains.' };
+      return renderBody();
+    }
+    saveList(net.domains.filter((d) => !own.includes(d)));
   }
-  function showSets() {
-    const all = net.templates || [];
-    sets.replaceChildren(
-      ...[...new Set(all.map((t) => t.group))].flatMap((g) => [
+  return [
+    head('Add a set'),
+    block(
+      [...new Set(all.map((t) => t.group))].map((g) => [
         h('div.cap', g.toUpperCase()),
         h(
           'div.kits',
-          ...all
+          all
             .filter((t) => t.group === g)
             .map((t) => {
-              const b = btn((isOn(t) ? '✓ ' : '+ ') + t.name, () => toggleSet(t), 'kit', savingDomains);
+              const b = btn((isOn(t) ? '✓ ' : '+ ') + t.name, () => toggle(t), 'kit', savingDomains);
               b.title = t.domains.join('\n');
               b.setAttribute('aria-pressed', isOn(t));
               return b;
             }),
         ),
       ]),
+      all.filter((t) => t.note && isOn(t)).map((t) => h('p.warn', t.note)),
+    ),
+  ];
+}
+
+function webSearch() {
+  if (net.webTools === undefined) return [];
+  const list = selectOf('Provider web search and fetch', [[false, 'Blocked'], [true, 'Allowed']], net.webTools, (on) => {
+    savingWeb = true;
+    list.disabled = true;
+    send('webTools', on);
+  });
+  list.disabled = savingWeb;
+  return [
+    head('Provider web search'),
+    block(
+      h('div.kv', h('span.muted', 'Runs outside this list'), list),
+      h('p.hint', 'For this project. When allowed, the provider searches and reads web pages for the agent, so text from the project can leave through a search or an address, whatever the list allows.'),
+      net.webNote ? h('p.' + (net.webNote.ok ? 'ok' : 'danger'), net.webNote.text) : '',
+    ),
+  ];
+}
+
+function openInternet() {
+  if (!net.running) return [head('Open internet'), block(h('p.muted', 'Can be switched on for a running session.'))];
+  return [
+    head('Open internet'),
+    block(
+      net.internet
+        ? [h('p.danger', 'All public sites are open in this session. The list is not in use.'), row(btn('Back to allowlist', () => send('internet', false), '', savingDomains))]
+        : [
+            h('p.muted', 'For this session only. A malicious page could make the agent send your code out.'),
+            net.internet === false ? row(btn('Allow all sites…', () => send('internet', true), 'red', savingDomains)) : '',
+          ],
+    ),
+  ];
+}
+
+function renderNetwork() {
+  if (!net || !net.project) {
+    bodyBox.replaceChildren(
+      h('p.empty.muted', !net ? 'Loading…' : net.failed ? 'The launcher status could not be read. See the "Now" tab.' : 'Open a local project first.'),
     );
-    notes.replaceChildren(...all.filter((t) => t.note && isOn(t)).map((t) => h('p.orange', t.note)));
+    return;
   }
-  function sync() {
-    showSets();
-    count.textContent = domains.length ? '　' + domains.length : '';
-    redraw(field, input,
-      domains.map((d, i) =>
-        h(
-          'span.chip' + (domainRe.test(d) ? '' : '.bad'),
-          d,
-          btn(
-            '×',
-            () => {
-              domains.splice(i, 1);
-              result.textContent = '';
-              sync();
-              input.focus({ preventScroll: true });
-            },
-            '',
-            savingDomains,
-          ),
-        ),
-      ),
-    );
-    save.disabled = savingDomains || same();
-  }
-  function add(text) {
-    for (const d of toDomains(text)) if (!domains.includes(d)) domains.push(d);
-    input.value = domainDraft = '';
-    result.textContent = '';
-    sync();
-    input.focus();
-  }
-  function submit() {
-    if (domainDraft.trim()) add(domainDraft);
-    const bad = domains.filter((d) => !domainRe.test(d));
-    if (bad.length) {
-      result.className = 'danger';
-      result.textContent = 'Not a domain: ' + few(bad);
-      field.querySelector('.bad')?.scrollIntoView({ block: 'nearest' });
-      return;
-    }
-    savingDomains = true;
-    send('saveDomains', { before: net.domains, domains });
-    render();
-  }
-  input.oninput = () => {
-    domainDraft = input.value;
-    save.disabled = same();
-  };
+  const input = h('input.add');
+  input.placeholder = 'Add a domain';
+  input.setAttribute('aria-label', 'Add a domain');
+  input.value = domainDraft;
+  input.disabled = savingDomains;
+  input.oninput = () => (domainDraft = input.value);
   input.onkeydown = (e) => {
     if (['Enter', ' ', ','].includes(e.key)) {
       e.preventDefault();
-      add(input.value);
+      addDomains(input.value);
     }
   };
   input.onpaste = (e) => {
     e.preventDefault();
-    add(input.value + ' ' + e.clipboardData.getData('text'));
+    input.value = domainDraft = (input.value + ' ' + e.clipboardData.getData('text')).trim();
+    addDomains(input.value);
   };
-  sync();
-  form.append(
-    h('div.cap', 'PROJECT DOMAINS', count),
-    field,
-    hint('example.com is that host only. .example.com also covers every subdomain. Full addresses can be pasted.'),
-    hint('The agent can send data to every domain in this list. Its own API works without an entry here.'),
-    notes,
-    row(save, result, space(), btn('Edit as file', () => send('domainFile'), 'link', savingDomains)),
-    ...(net.templates?.length
-      ? [h('hr'), h('h3', 'Templates'), hint('Click one to put its domains in the list above, then Save. Click again to take them out.'), sets]
-      : []),
+  const note = netNote || net.saved;
+  bodyBox.replaceChildren(
+    h(
+      'div.cols.two',
+      column(
+        'view',
+        h(
+          'div.bar',
+          input,
+          btn(savingDomains ? 'Saving…' : 'Add', () => addDomains(input.value), '', savingDomains),
+          note ? h('span.note.' + (note.ok ? 'ok' : 'danger'), note.text) : '',
+          space(),
+          btn('Edit as file', () => send('domainFile'), 'link quiet', savingDomains),
+        ),
+        h('p.lead.hint', 'The agent can send data to every domain in this list; its own API works without an entry. example.com is that host only, .example.com also covers every subdomain.'),
+        h('div.domain.titles', h('span', 'DOMAIN'), h('span', 'STATUS'), h('span.requests', 'REQUESTS'), h('span.from', 'FROM'), h('span')),
+        domainRows(),
+        apiRequests(),
+      ),
+      column('rail', templateSets(), webSearch(), openInternet()),
+    ),
   );
 }
+// ---- Image ----------------------------------------------------------------------------
+
 /** Shown like the fields of the editor below: a caption, then one chip per item. */
 const chips = (title, items) =>
   items.length ? [h('div.cap', title), h('div.chips.fixed', ...items.map((i) => h('span.chip', i)))] : [];
@@ -367,7 +494,6 @@ const versions = (list) => list.map((i) => (i.version ? i.name + ' ' + i.version
 function included() {
   const c = s.standard;
   return [
-    h('h3', 'Already included'),
     hint('In every image. You do not need to add these.'),
     ...(c
       ? [
@@ -403,8 +529,18 @@ function installed(recipe) {
   for (const e of out) for (const chip of e.children || []) if (/ libraries and fonts$/.test(chip.textContent)) chip.title = few.join(', ');
   return out;
 }
+/** What the last build added, as far as the fields of the editor do not show it. */
+function added() {
+  if (s.name === 'local') return [hint('Nothing. This is the clean starting point of every other image.')];
+  const out = installed(s.recipe);
+  return out.length ? out : [hint(s.recipe ? 'What the editor shows.' : 'Listed after the next build.')];
+}
 function linux() {
-  const list = h('nav', h('div.cap', 'IMAGES'));
+  if (!s) {
+    bodyBox.replaceChildren(h('p.empty.muted', 'Loading…'));
+    return;
+  }
+  const list = column('images', head('Images'));
   const names = [...s.names];
   if (s.creating) names.push(s.name);
   const change = (fn) => {
@@ -428,54 +564,58 @@ function linux() {
         ),
       ),
     );
-    root.append(d);
+    document.body.append(d);
     d.showModal();
     return false;
   }
   const images = h('div.names');
   list.append(images);
-  for (const n of names)
-    images.append(
-      btn(
-        [h('span', '⬡'), label(n), space(), s.project && n === s.selected ? '✓' : ''],
-        () => change(() => send('select', n)),
-        n === s.name ? 'chosen' : '',
-        build?.running || (s.creating && n === s.name),
-      ),
+  for (const n of names) {
+    const about = [
+      s.project && n === s.selected ? 'used by ' + s.project : '',
+      dates['claude-sandbox:' + n] ? 'built ' + dates['claude-sandbox:' + n] : 'not built',
+    ].filter(Boolean).join(' · ');
+    const b = btn(
+      [h('span.cut', label(n)), h('small.cut', about)],
+      () => change(() => send('select', n)),
+      'item tall' + (n === s.name ? ' on' : ''),
+      build?.running || (s.creating && n === s.name),
     );
-  list.append(btn('+ New image', () => change(() => send('new')), 'link', build?.running));
+    b.title = label(n) + '\n' + about;
+    images.append(b);
+  }
+  list.append(h('div.block.after', row(btn('New image', () => change(() => send('new')), '', build?.running))));
   if (s.updated)
     list.append(
       h(
-        'div.update',
-        btn('Update everything', () => send('updateAll'), s.updated.due ? 'primary' : '', build?.running),
-        h('small' + (s.updated.due ? '.orange' : ''), s.updated.text),
+        'div.block.update',
+        row(btn('Update all', () => send('updateAll'), s.updated.due ? 'primary' : '', build?.running)),
+        h('small' + (s.updated.due ? '.warn' : ''), s.updated.text),
         h('small', 'New versions of all programs in all images. Takes a few minutes.'),
       ),
     );
-  const title = row(
-    h('h2', label(s.name)),
+  const name = h('b.cut', label(s.name));
+  name.title = label(s.name);
+  const changed = h('span.warn.unsaved', 'unsaved changes');
+  changed.hidden = !dirty && !s.creating;
+  const mark = () => {
+    dirty = true;
+    changed.hidden = false;
+  };
+  const title = h(
+    'div.bar',
+    name,
+    changed,
     space(),
     !s.project
       ? ''
       : s.selected === s.name
-      ? h('span.ok', '✓ Selected for ' + s.project)
-      : btn('Use for this project', () => change(() => send('use')), '', s.creating || build?.running),
+        ? h('span.ok.cut', '✓ Selected for ' + s.project)
+        : btn('Use for this project', () => change(() => send('use')), '', s.creating || build?.running),
+    s.name === 'local' ? '' : btn('Duplicate', () => change(() => send('duplicate')), 'link', s.creating || build?.running),
+    s.name === 'local' ? '' : btn('Delete', () => send('delete'), 'link danger', s.used || build?.running),
   );
-  const form = h('div.form', title);
-  if (s.name !== 'local') {
-    const more = h(
-      'details.menu',
-      h('summary', '⋯'),
-      h(
-        'div',
-        btn('Duplicate', () => change(() => send('duplicate')), '', s.creating || build?.running),
-        btn('Delete', () => send('delete'), 'danger', s.used || build?.running),
-      ),
-    );
-    title.append(more);
-  }
-  form.append(...included(), h('h3', 'Added in this image'));
+  const form = h('div.form');
   if (s.name === 'local')
     form.append(
       hint('Nothing. This is the clean starting point of every other image.'),
@@ -484,12 +624,8 @@ function linux() {
   else if (!s.recipe)
     form.append(
       hint(s.description || ''),
-      ...installed(),
       hint('This image is edited in its Dockerfile.'),
-      row(
-        btn('Duplicate', () => change(() => send('duplicate')), '', build?.running),
-        btn('Open Dockerfile', () => send('file'), 'link'),
-      ),
+      row(btn('Open Dockerfile', () => send('file'), 'link')),
     );
   else {
     const r = s.recipe,
@@ -500,7 +636,7 @@ function linux() {
     input.value = r.draft || '';
     input.oninput = () => {
       r.draft = input.value;
-      dirty = true;
+      mark();
       clearTimeout(findTimer);
       const q = input.value.trim();
       if (!q) return onFound({ query: '', items: [] });
@@ -516,7 +652,7 @@ function linux() {
               '×',
               () => {
                 r.packages.splice(j, 1);
-                dirty = true;
+                mark();
                 said = '';
                 sync();
                 showNotes();
@@ -539,7 +675,7 @@ function linux() {
         if (n && !['sudo', 'apt', 'apt-get', 'install', '-y'].includes(n) && !r.packages.includes(n))
           r.packages.push(n);
       input.value = r.draft = '';
-      dirty = true;
+      mark();
       said = '';
       onFound({ query: '', items: [] });
       sync();
@@ -562,7 +698,7 @@ function linux() {
     commands.disabled = !!build?.running;
     commands.oninput = () => {
       r.commands = commands.value;
-      dirty = true;
+      mark();
       onSync();
     };
     const kits = h('div.kits'),
@@ -587,7 +723,7 @@ function linux() {
         commands.value = [commands.value.trimEnd(), ...missing].filter(Boolean).join('\n');
       }
       r.commands = commands.value;
-      dirty = true;
+      mark();
       sync();
     }
     function showKits() {
@@ -614,7 +750,7 @@ function linux() {
         if (v.status === 'ok' || v.status === 'missing') continue;
         r.packages.splice(r.packages.indexOf(v.name), 1);
         delete verdicts[v.name];
-        dirty = true;
+        mark();
         const kit = v.status === 'kit' && s.kits.find((k) => k.id === v.kit);
         if (kit && !has(kit)) toggle(kit);
         said = v.text + (kit ? '. Switched it on.' : ', so it was not added.');
@@ -633,7 +769,7 @@ function linux() {
               btn(n, () => {
                 r.packages[r.packages.indexOf(v.name)] = n;
                 r.packages = [...new Set(r.packages)];
-                dirty = true;
+                mark();
                 sync();
                 showNotes();
               }),
@@ -654,59 +790,55 @@ function linux() {
     showNotes();
     if (s.name === 'web') form.append(hint('Comes with puddibox, and an update may overwrite it. Duplicate it to make your own version.'));
     form.append(
-      h('div.cap', 'LANGUAGES'),
+      head('Languages'),
       kits,
       reach,
-      h('div.cap', 'PACKAGES'),
+      head('Debian packages'),
       field,
       found,
       notes,
       hint('Programs and libraries from Debian. Press Enter or paste a list, including apt install commands.'),
-      ...installed(r),
-      h('div.cap', 'COMMANDS　', h('small', 'Optional')),
+      head('Build commands', 'optional'),
       commands,
       hint('Runs as root with internet access during the build.'),
-      btn(
-        '▸ Dockerfile',
-        () => {
-          if (input.value) add(input.value);
-          send('file', r);
-        },
-        'link',
-        build?.running,
+      row(
+        btn(
+          'Open Dockerfile',
+          () => {
+            if (input.value) add(input.value);
+            send('file', r);
+          },
+          'link',
+          build?.running,
+        ),
       ),
     );
-    if (s.creating && !build?.running) queueMicrotask(() => input.focus());
   }
   const output = h('div');
   output.id = 'output';
   const date = s.built || dates['claude-sandbox:' + s.name];
-  form.append(
-    h('hr'),
-    row(
-      build?.running
-        ? btn('Cancel', () => send('cancelBuild'), 'danger')
-        : btn(
-            '▶　Build',
-            () => {
-              const r = s.recipe;
-              if (r?.draft) {
-                for (const n of r.draft.split(/[,\s]+/))
-                  if (n && !['sudo', 'apt', 'apt-get', 'install', '-y'].includes(n) && !r.packages.includes(n))
-                    r.packages.push(n);
-                r.draft = '';
-              }
-              error = '';
-              send('build', r);
-            },
-            'primary',
-          ),
-      space(),
-      hint(date ? 'Built ' + date : ''),
-    ),
-    output,
+  title.append(
+    build?.running
+      ? btn('Cancel', () => send('cancelBuild'), 'red')
+      : btn(
+          'Build',
+          () => {
+            const r = s.recipe;
+            if (r?.draft) {
+              for (const n of r.draft.split(/[,\s]+/))
+                if (n && !['sudo', 'apt', 'apt-get', 'install', '-y'].includes(n) && !r.packages.includes(n))
+                  r.packages.push(n);
+              r.draft = '';
+            }
+            error = '';
+            send('build', r);
+          },
+          'primary',
+        ),
   );
-  root.append(h('div.layout', list, h('section', form)));
+  form.append(hint(date ? 'Built ' + date : ''), output);
+  bodyBox.replaceChildren(h('div.cols.image', list, column('view', title, form), column('rail', head('Already included'), block(included()), head('Added in this image'), block(added()))));
+  if (s.creating && !build?.running) queueMicrotask(() => document.querySelector('.form .chips input')?.focus());
   outputView();
 }
 function outputView() {
@@ -716,7 +848,15 @@ function outputView() {
   if (build.running)
     out.append(row(h('span.spin'), 'Building · ' + Math.floor((Date.now() - build.started) / 1000) + 's'));
   else if (build.ok)
-    out.append(h('p.ok', 'Build complete' + (build.runningSession ? ' · From the next session' : '')));
+    out.append(
+      h(
+        'p.ok',
+        'Build complete' +
+          (s.project && s.selected !== s.name
+            ? ' · ' + s.project + ' still uses ' + label(s.selected) + '. Press "Use for this project" to switch.'
+            : build.runningSession ? ' · From the next session' : ''),
+      ),
+    );
   else out.append(h('p.danger', build.error || 'Build failed'));
   if (build.lines.length)
     out.append(
@@ -731,21 +871,16 @@ function outputView() {
       logsOpen || build.running ? h('pre', logsOpen ? build.lines.join('\n') : build.lines.at(-1)) : '',
     );
 }
-function renderWindows() {
-  const form = h('div.form');
-  root.append(h('section', form));
-  if (!s.available) {
-    form.append(hint('Windows Sandbox is unavailable on this computer.'));
+function renderWindows(form) {
+  form.append(head('Windows tools'));
+  if (!s?.available) {
+    form.append(block(hint(s ? 'Windows Sandbox is unavailable on this computer.' : 'Loading…')));
     return;
   }
-  form.append(
-    row(
-      h('h2', 'Windows tools'),
-      space(),
-      btn('Open folder', () => win('folder')),
-    ),
-    hint('C:\\tools　·　Shared across all projects'),
-  );
+  const box = h('div.block');
+  form.append(box);
+  form = box;
+  form.append(row(h('span.hint', 'C:\\tools · shared across all projects'), space(), btn('Open folder', () => win('folder'))));
   if (enabled && !missing) {
     const search = h('input.search');
     search.type = 'search';
@@ -855,7 +990,6 @@ function renderWindows() {
       'Portable tools work by name in winrun. On the desktop use C:\\tools. Installers must run again at each start.',
     ),
     row(
-      btn('Test', () => win('test')),
       space(),
       s.running && hint('Changes apply at the next Sandbox start, or next session for a new tools folder.'),
     ),
@@ -863,7 +997,7 @@ function renderWindows() {
 }
 let searchTimer;
 function kind(t) {
-  return t.kind === 'portable' ? h('span.ok', 'Ready to use') : h('span.orange', 'Installer');
+  return t.kind === 'portable' ? h('span.ok', 'Ready to use') : h('span.warn', 'Installer');
 }
 function matches() {
   const el = document.querySelector('#results');
@@ -956,8 +1090,38 @@ async function transfer(items) {
     ack = null;
   }
 }
+// A redraw closes an open dropdown, so a new state waits (at most 10 s) while one has the focus.
+let held, heldTimer;
+function receiveDock(m) {
+  if (m.type === 'state') {
+    held = m;
+    if (document.activeElement?.tagName !== 'SELECT') return deliver();
+    heldTimer ??= setTimeout(deliver, 10000);
+    return;
+  }
+  pbNow.receive(m);
+}
+let lastState = '';
+function deliver() {
+  clearTimeout(heldTimer);
+  heldTimer = undefined;
+  const m = held;
+  held = undefined;
+  if (!m) return;
+  const key = JSON.stringify(m.state);
+  // The same state again only asks for the diff anew: the file may have changed.
+  if (key === lastState) return pbNow.refreshDiff();
+  lastState = key;
+  pbNow.receive(m);
+}
+root.addEventListener('focusout', () => {
+  if (held) setTimeout(deliver, 250);
+});
+document.addEventListener('click', (e) => {
+  for (const m of root.querySelectorAll('.menu[open]')) if (!m.contains(e.target)) m.removeAttribute('open');
+});
 window.onmessage = ({ data: m }) => {
-  if (m.dock) return window.dockHost.receive?.(m.dock);
+  if (m.dock) return receiveDock(m.dock);
   switch (m.type) {
     case 'state':
       if (m.soft && (dirty || s?.creating)) {
@@ -973,28 +1137,22 @@ window.onmessage = ({ data: m }) => {
       if (!build?.running) build = null;
       break;
     case 'show':
-      return go(m.page);
+      go(m.page);
+      if (m.select) pbNow.select(m.select);
+      return;
     case 'settings':
       prefs = m;
-      if (page === 'settings') render();
+      if (page === 'settings') renderBody();
       return;
-    case 'network': {
-      // Keep what the user is typing, unless this is the answer to Save.
-      const old = net?.domains;
+    case 'network':
       if (m.saved) savingDomains = false;
-      if (m.saved?.ok || !old || !domains || !m.domains) domains = undefined;
-      else
-        domains = [
-          ...m.domains.filter((d) => domains.includes(d) || !old.includes(d)),
-          ...domains.filter((d) => !old.includes(d) && !m.domains.includes(d)),
-        ];
+      savingWeb = false;
+      netNote = undefined;
+      // What the user is typing stays, unless it was just saved.
+      if (m.saved?.ok) domainDraft = '';
       net = m;
-      if (page !== 'network') return;
-      const typing = document.activeElement?.closest?.('.chips');
-      render();
-      if (typing) document.querySelector('.chips input')?.focus();
+      if (page === 'network') renderBody();
       return;
-    }
     case 'max':
       maxed = m.value;
       break;
@@ -1004,11 +1162,16 @@ window.onmessage = ({ data: m }) => {
       return onFound?.(m);
     case 'packagesReady':
       verdicts = {};
-      if (page === 'images' && s?.recipe?.packages.length) send('checkPackages', s.recipe.packages);
+      if (page === 'image' && s?.recipe?.packages.length) send('checkPackages', s.recipe.packages);
       return;
+    case 'buildRequest':
+      // A Build or Rebuild button elsewhere. Unsaved edits are not dropped or saved unasked.
+      if (!dirty && !s?.creating) return send('buildSelected');
+      error = 'This page has unsaved changes. Press Build to save and build them.';
+      break;
     case 'dates':
       dates = m.items;
-      if (page === 'images' && !dirty && !s.creating && !build) render();
+      if (page === 'image' && !dirty && !s.creating && !build) renderBody();
       return;
     case 'build': {
       const fresh = !build?.running;
@@ -1024,15 +1187,15 @@ window.onmessage = ({ data: m }) => {
         bad: /Debian has no package ([a-z0-9+.-]*[a-z0-9+])/.exec(m.error || '')?.[1],
       };
       logsOpen = false;
-      if (page === 'images') render();
+      if (page === 'image') renderBody();
       return;
     case 'error':
       if (m.action === 'win' && ['chunk', 'dropStart', 'dropDir', 'dropEnd'].includes(m.kind)) ack?.fail(m.text);
       error = missing && m.kind === 'updates' ? '' : m.text;
       checking = false;
       waiting = '';
-      if (m.action === 'build') build = null;
-      savingDomains = false;
+      if (m.action === 'build' || m.action === 'updateAll') build = null;
+      savingDomains = savingWeb = false;
       break;
     case 'ack':
       ack?.ok();
@@ -1046,7 +1209,7 @@ window.onmessage = ({ data: m }) => {
         win('updates');
       }
       received = true;
-      if (page !== 'windows') return;
+      if (page !== 'settings') return;
       break;
     case 'missingWinget':
       missing = true;
@@ -1054,7 +1217,7 @@ window.onmessage = ({ data: m }) => {
     case 'progress':
       progress = m.text;
       error = '';
-      if (page !== 'windows') return;
+      if (page !== 'settings') return;
       break;
     case 'results':
       if (query.trim() !== m.query) return;
@@ -1068,22 +1231,19 @@ window.onmessage = ({ data: m }) => {
     case 'updates':
       checking = false;
       updates = Array.isArray(m.items) ? m.items : [];
-      if (page !== 'windows') return;
-      {
-        const focused = document.activeElement?.classList.contains('search');
-        render();
-        if (focused) document.querySelector('.search')?.focus();
-      }
+      if (page !== 'settings') return;
+      renderBody();
       return;
     case 'toolDone':
       query = waiting = '';
       results = [];
       info = null;
-      if (page !== 'windows') return;
+      if (page !== 'settings') return;
       break;
     default:
       return;
   }
   render();
 };
+pbNow.connect((dock) => api.postMessage({ dock }));
 send('ready');

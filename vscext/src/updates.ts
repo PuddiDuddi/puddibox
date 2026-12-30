@@ -43,8 +43,8 @@ export function registerReminder(ctx: vscode.ExtensionContext): void {
       u.days === undefined
         ? 'puddibox: the programs in your images have not been updated yet.'
         : `puddibox: the programs in your images were last updated ${u.days} days ago. An update brings security fixes.`,
-      'Update everything', 'Remind me tomorrow');
-    if (pick === 'Update everything') await vscode.commands.executeCommand('puddibox.updateImages');
+      'Update all', 'Remind me tomorrow');
+    if (pick === 'Update all') await vscode.commands.executeCommand('puddibox.updateImages');
   }
   const run = (): void => { void check().catch(() => undefined); };
   const first = setTimeout(run, 60_000), timer = setInterval(run, 3_600_000);
