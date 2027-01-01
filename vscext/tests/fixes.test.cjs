@@ -22,6 +22,7 @@ let features = [],
   answer,
   receive,
   project = path.join(home, 'proj');
+let press, page;
 const nothing = () => ({ dispose() {} });
 const state = {};
 const ctx = { subscriptions: [], extensionUri: 'ext', globalState: { get: (k, d) => state[k] ?? d, update: async (k, v) => { state[k] = v; } } };
@@ -44,13 +45,15 @@ const vscode = {
     showErrorMessage: async (m) => { throw Error(m); },
     withProgress: (o, f) => f(),
     onDidCloseTerminal: nothing,
+    createTreeView: () => ({ visible: true, onDidChangeVisibility: (f) => ((press = f), nothing()), dispose() {} }),
     createStatusBarItem: () => ({ show() {}, hide() {}, dispose() {} }),
-    createWebviewPanel: () => ({
+    createWebviewPanel: () => (page = {
+      visible: true,
       webview: { asWebviewUri: String, onDidReceiveMessage: (f) => (receive = f), postMessage: (m) => posted.push(m) },
-      onDidDispose: nothing,
+      onDidDispose: (f) => ((page.gone = f), nothing()),
       onDidChangeViewState: nothing,
-      reveal() {},
-      dispose() {},
+      reveal() { page.shown = true; },
+      dispose() { page.disposed = true; page.gone(); },
     }),
   },
   commands: { registerCommand: (n, f) => ((commands[n] = f), nothing()), executeCommand: async (n, ...a) => commands[n]?.(...a) },
@@ -69,7 +72,7 @@ const stubs = {
   './dock/view': { refreshDock() {}, isDockVisible: () => false, addScreen: () => () => {}, dockMessage: async () => {} },
   './preview': { registerPreview() {}, openPreview: async () => {}, closePreview: async () => {}, previewPort: () => undefined },
   './jobs': { buildLock: async () => ({ close() {} }), script: (file, args) => (builds.push(args), { cancel() {}, done: Promise.resolve(0) }) },
-  './dock/data': { invalidateImages() {}, listImages: async () => new Map() },
+  './dock/data': { invalidateImages() {}, listImages: async () => new Map(), outsideGit: async () => [] },
 };
 const load = Module._load;
 Module._load = function (id, ...rest) {
@@ -90,6 +93,18 @@ test('a double click starts one session', async () => {
   assert.equal(launched.length, 1);
   assert(isStarting(project));
   endStart(project);
+});
+
+test('only a launcher that knows -BriefCheck gets it', async () => {
+  const before = features;
+  for (const [has, wanted] of [[['briefCheck'], true], [[], false]]) {
+    features = has;
+    launched.length = 0;
+    await commands['puddibox.start']();
+    endStart(project);
+    assert.equal(launched[0].includes('-BriefCheck'), wanted);
+  }
+  features = before;
 });
 
 test('a shell joins a running session only when the launcher can do that', async () => {
@@ -131,4 +146,43 @@ test('a build keeps the image of the project, except for a new one; Rebuild buil
   receive({ action: 'build', arg: { packages: [], commands: '' } });
   await wait(30);
   assert.equal(getAgentImage(ctx, project), 'three');
+});
+
+test('the icon closes the page that is in front, shows one that is covered, and opens a new one', async () => {
+  const first = page, asked = () => posted.filter((m) => m.type === 'close').length;
+  first.shown = false;
+  press();
+  await wait(10);
+  assert.equal(asked(), 1);
+  assert(!first.disposed && !first.shown);
+  receive({ action: 'close' });
+  await wait(10);
+  assert(first.disposed);
+  press();
+  await wait(30);
+  assert.notEqual(page, first);
+  page.visible = false;
+  page.shown = false;
+  press();
+  await wait(10);
+  assert(page.shown && !page.disposed);
+  assert.equal(asked(), 1);
+  // A running build is not stopped without a question.
+  page.visible = true;
+  receive({ action: 'ready' });
+  let finish;
+  stubs['./jobs'].script = () => ({ cancel() {}, done: new Promise((r) => (finish = r)) });
+  receive({ action: 'build', arg: { packages: [], commands: '' } });
+  await wait(30);
+  if (finish) {
+    receive({ action: 'close' });
+    await wait(10);
+    assert(!page.disposed);
+    answer = 'Stop and close';
+    receive({ action: 'close' });
+    await wait(10);
+    assert(page.disposed);
+    answer = undefined;
+    finish(1);
+  } else assert.fail('the build did not start');
 });

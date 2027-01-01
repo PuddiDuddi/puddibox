@@ -15,6 +15,6 @@ function Get-DataDir {
         throw "settings.json: dataDir must be a full path on a local drive, not '$dir'."
     }
     # Without the drive a new, empty state would hide the old one.
-    if (-not (Test-Path -LiteralPath $dir -PathType Container)) { throw "The data folder $dir is not there. Connect the drive, or change it in the puddibox Settings tab." }
+    if (-not (Test-Path -LiteralPath $dir -PathType Container)) { throw "The data folder $dir is not there. Connect the drive, or change it in the puddibox Settings page." }
     return "$dir".TrimEnd('\')
 }

@@ -21,15 +21,16 @@
   - Windows Sandbox (optional, -WindowsSandbox Headless|Gui): the agent gets the "winrun"
     command. The launcher runs each request in a disposable Windows Sandbox without network.
     The agent never reaches wsb.exe. See AGENTS.md, section "Windows Sandbox".
-  - After the session the launcher lists every new or changed file that Windows tools execute
-    or trust (a nested .git, conftest.py, pyproject.toml, .bat, links, ...). If the session was
-    killed, the list is shown at the next start for the same project.
+  - After the session the launcher checks for new or changed files that Windows tools execute or
+    trust (a nested .git, .vscode, .bat, links, ...) and lists them. If the session was killed,
+    the list is shown at the next start for the same project. With -BriefCheck (used by the
+    VS Code extension) it prints only their number, because the Queue shows them.
 
 .EXAMPLE
   .\claude-box.ps1                       # current folder, normal permission prompts
   .\claude-box.ps1 -Path D:\proj\foo -Bypass
   .\claude-box.ps1 -Shell                # bash in the same sandbox instead of the agent
-  .\claude-box.ps1 -Provider codex       # another agent; the default is chosen in the puddibox Settings tab
+  .\claude-box.ps1 -Provider codex       # another agent; the default is chosen in the puddibox Settings page
   .\claude-box.ps1 -AllowDomain github.com,.githubusercontent.com   # also opens an exfiltration path
   .\claude-box.ps1 -Continue             # continue the last conversation
   .\claude-box.ps1 -Resume               # pick a conversation to resume
@@ -69,6 +70,8 @@ param(
     # File name in agent\providers. Empty: the choice in settings.json, else claude.
     [string]$Provider = "",
     [switch]$Pause,
+    # The VS Code extension shows the findings of the check, so the launcher prints only their number.
+    [switch]$BriefCheck,
     [switch]$SetToken,
     [switch]$RemoveToken,
     # Web search, web fetch and other tools that run at the API provider, for this project.
@@ -97,6 +100,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'lib\wsb.ps1')
 . (Join-Path $PSScriptRoot 'lib\settings.ps1')
 . (Join-Path $PSScriptRoot 'lib\providers.ps1')
+. (Join-Path $PSScriptRoot 'lib\cleanup.ps1')
 $DataDir = Get-DataDir
 $Agent = Get-Provider $Provider
 
@@ -110,11 +114,20 @@ function Write-Timing([string]$Step) {
     $script:TimingLast = $now
 }
 
-# In a separate window (-Pause) keep errors and the review readable before the window closes.
+# Windows Terminal closes a window by itself only after exit code 0; after any other code it stays
+# and asks for Ctrl+D. With -Pause the user has already seen the result, so the code is 0 there.
+# The VS Code terminal closes after any code, and the extension reads the code (vscext/src/keys.ts).
+function Exit-Launcher([int]$Code) {
+    if ($Pause -and $env:TERM_PROGRAM -ne 'vscode') { exit 0 }
+    exit $Code
+}
+
+# In a separate window (-Pause) keep errors and the findings readable before the window closes.
 trap {
     if ($Pause) {
         Write-Host "ERROR: $_" -ForegroundColor Red
         [void](Read-Host "Press Enter to close")
+        Exit-Launcher 1
     }
     break
 }
@@ -181,7 +194,8 @@ function Assert-Wslc([string]$Step) {
 
 function Remove-WslcContainer([string]$Name) {
     # Best effort; errors (e.g. "no such container") are expected and ignored.
-    $null = Invoke-WslcQuiet container stop $Name
+    # They keep nothing that a longer wait could save.
+    $null = Invoke-WslcQuiet container stop -t 2 $Name
     $null = Invoke-WslcQuiet container rm $Name
 }
 
@@ -326,26 +340,128 @@ public static class PuddiboxCred {
 '@
 }
 
-# Prints the alerts and returns them as objects (change, path, detail, reason); none = no output.
+# Runs git in the project, only to read. Text goes in and out as UTF-8; paths never become arguments.
+function Invoke-GitRead([string]$Arguments, [string]$Text) {
+    $exe = (Get-Command git -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+    $info = New-Object System.Diagnostics.ProcessStartInfo
+    $info.FileName = $exe
+    $info.Arguments = '-c core.fsmonitor=false -c core.quotePath=false -C "' + $Project.Replace('\', '/') + '" ' + $Arguments
+    $info.WorkingDirectory = [IO.Path]::GetTempPath()
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardInput = $info.RedirectStandardOutput = $info.RedirectStandardError = $true
+    $info.StandardOutputEncoding = New-Object System.Text.UTF8Encoding $false
+    $git = [System.Diagnostics.Process]::Start($info)
+    try {
+        # Both outputs are read while git still gets its input, or full pipes would block it.
+        $out = $git.StandardOutput.ReadToEndAsync()
+        $err = $git.StandardError.ReadToEndAsync()
+        $bytes = (New-Object System.Text.UTF8Encoding $false).GetBytes($Text)
+        $git.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
+        $git.StandardInput.Close()
+        if (-not $git.WaitForExit(60000)) { $git.Kill(); throw 'git did not answer' }
+        # check-ignore: 1 = nothing is ignored
+        if ($git.ExitCode -notin 0, 1) { throw "git failed: $($err.Result.Trim())" }
+        return $out.Result
+    } finally { $git.Dispose() }
+}
+
+# Whether a file is the blob of a commit: byte for byte, or a text file with Windows line ends.
+function Test-GitBlob([string]$File, [string]$Blob) {
+    if ((Get-Item -LiteralPath $File -Force).Length -gt 64MB) { return $false }
+    $bytes = [IO.File]::ReadAllBytes($File)
+    $sha = $(if ($Blob.Length -eq 64) { [Security.Cryptography.SHA256]::Create() } else { [Security.Cryptography.SHA1]::Create() })
+    try {
+        $versions = @(, $bytes)
+        if ([Array]::IndexOf($bytes, [byte]0) -lt 0) {
+            $latin = [Text.Encoding]::GetEncoding(28591)   # one character per byte
+            $versions += , $latin.GetBytes($latin.GetString($bytes).Replace("`r`n", "`n"))
+        }
+        foreach ($v in $versions) {
+            $start = [Text.Encoding]::ASCII.GetBytes("blob $($v.Length)`0")
+            $sha.Initialize()
+            [void]$sha.TransformBlock($start, 0, $start.Length, $null, 0)
+            [void]$sha.TransformFinalBlock($v, 0, $v.Length)
+            if ([BitConverter]::ToString($sha.Hash).Replace('-', '') -eq $Blob) { return $true }
+        }
+        return $false
+    } finally { $sha.Dispose() }
+}
+
+# Nobody has to review a file twice. The agent cannot write .git, so a file that is exactly as in the
+# last commit was committed by the user: it is left out and counted in ReviewCommitted. The others get
+# inGit: git lists the file as a change, so the review of the changes shows it too.
+function Select-ReviewOpen([object[]]$Changes, [hashtable]$After) {
+    # Files of a nested repository are not in the list of git. The folder alone is.
+    $nested = @($After.Keys | Where-Object { $_ -match '^(.+/)\.git$' } | ForEach-Object { $_.Substring(0, $_.Length - 4) })
+    $plain = @($Changes | Where-Object {
+        $p = $_.path
+        $After[$p] -notmatch '^(dir$|link)' -and $p -notmatch '(^|/)\.git(/|$)|[\x00-\x1f]' -and -not ($nested | Where-Object { $p.StartsWith($_) })
+    })
+    if (-not $plain) { return $Changes }
+    # The first line is a dummy: .NET can put a byte order mark in front of it.
+    $blobs = @((Invoke-GitRead 'cat-file --batch-check' ("-`n" + (@($plain | ForEach-Object { "HEAD:$($_.path)`n" }) -join ''))) -split "`n")
+    $ignored = @((Invoke-GitRead 'check-ignore -z --stdin' ("-`0" + (@($plain | ForEach-Object { "$($_.path)`0" }) -join ''))) -split "`0")
+    $committed = @{}
+    for ($i = 0; $i -lt $plain.Count; $i++) {
+        $path = $plain[$i].path
+        if ($blobs[$i + 1] -match '^([0-9a-f]{40,64}) blob \d+$' -and (Test-GitBlob (Join-Path $Project $path) $Matches[1])) {
+            $committed[$path] = $true
+        } elseif ($ignored -cnotcontains $path) {
+            $plain[$i].inGit = $true
+        }
+    }
+    $script:ReviewCommitted = $committed.Count
+    $open = @($Changes | Where-Object { -not $committed[$_.path] })
+    # A new folder (.vscode) is done when every file in it is committed.
+    return @($open | Where-Object {
+        $p = "$($_.path)/"
+        $After[$_.path] -ne 'dir' -or $p -match '(^|/)\.(git|venv)/$' -or ($open | Where-Object { $_.path.StartsWith($p) }) -or
+            -not ($committed.Keys | Where-Object { $_.StartsWith($p) })
+    })
+}
+
+# Prints the alerts and returns them as objects (change, path, detail, reason, inGit); none = no output.
 # Removed entries are not reported: deleting a hook or a link cannot make Windows run anything.
-function Show-ReviewReport([hashtable]$Before, [hashtable]$After, [string]$Title) {
+# GitReadOnly: the agent could not write .git in that session.
+# Brief: one line instead of the list. Not with a writable .git or when git failed: VS Code runs git too, so
+# the user must know before going back to it. ReviewListed tells whether the list was printed.
+function Show-ReviewReport([hashtable]$Before, [hashtable]$After, [string]$Title, [bool]$GitReadOnly, [bool]$Brief) {
+    $script:ReviewCommitted = 0
+    $script:ReviewListed = $false
+    $gitFailed = $false
     $changes = @(foreach ($k in (@($Before.Keys) + @($After.Keys) | Sort-Object -Unique)) {
         if (-not $After.ContainsKey($k) -or -not (Test-ReviewEntry $k $After[$k])) { continue }
         $detail = $(if ($After[$k] -like 'link*') { $After[$k] } else { '' })
         $reason = Get-ReviewReason $k $After[$k]
         if (-not $Before.ContainsKey($k) -or -not (Test-ReviewEntry $k $Before[$k])) {
-            [pscustomobject]@{ change = 'added'; path = $k; detail = $detail; reason = $reason }
+            [pscustomobject]@{ change = 'added'; path = $k; detail = $detail; reason = $reason; inGit = $false }
         } elseif ($Before[$k] -ne $After[$k]) {
-            [pscustomobject]@{ change = 'changed'; path = $k; detail = $detail; reason = $reason }
+            [pscustomobject]@{ change = 'changed'; path = $k; detail = $detail; reason = $reason; inGit = $false }
         }
     })
+    if ($changes -and $GitReadOnly) {
+        $all = $changes
+        try { $changes = @(Select-ReviewOpen $all $After) } catch {
+            $script:ReviewCommitted = 0
+            $changes = $all
+            $gitFailed = $true
+            Write-Warning "Git could not be asked which files you committed, so all are listed: $_"
+        }
+        if ($script:ReviewCommitted -and -not $Brief) { Write-Host "Check: $($script:ReviewCommitted) file(s) that you committed are not listed." }
+    }
     # A new folder (a nested .git) is one alert, not one per file inside it.
     $newDirs = @($changes | Where-Object { $_.change -eq 'added' -and $After[$_.path] -eq 'dir' } | ForEach-Object { "$($_.path)/" })
     $changes = @($changes | Where-Object { $p = $_.path; -not ($newDirs | Where-Object { $p.StartsWith($_) }) })
     if (-not $changes) {
-        Write-Host "Review: nothing that Windows would run without you reading it."
+        Write-Host "Check: no new files that Windows would run without you reading them."
         return
     }
+    if ($Brief -and $GitReadOnly -and -not $gitFailed) {
+        Write-Host "$($changes.Count) item(s) to check in the Queue." -ForegroundColor Yellow
+        return $changes
+    }
+    $script:ReviewListed = $true
     Write-Host ""
     Write-Host "=== ALERT: CHECK BEFORE YOU RUN ANYTHING ON WINDOWS ===" -ForegroundColor Red
     Write-Host $Title -ForegroundColor Red
@@ -353,18 +469,19 @@ function Show-ReviewReport([hashtable]$Before, [hashtable]$After, [string]$Title
         Write-Host ("  {0,-7}  {1}  {2}" -f $c.change, $c.path, $c.detail).TrimEnd() -ForegroundColor Red
         Write-Host "           $($c.reason)" -ForegroundColor DarkYellow
     }
-    Write-Host "Delete what you did not ask for. The puddibox dock in VS Code has Show and Delete for each item." -ForegroundColor Yellow
+    Write-Host "Delete what you did not ask for. With the VS Code extension, the Queue of puddibox shows these items too." -ForegroundColor Yellow
     Write-Host ""
     return $changes
 }
 
-# The last review stays in a file, so the VS Code extension can show it after the window closes.
+# The findings stay in a file, so the VS Code extension can show them after the window closes.
 function Save-LastReview([string]$File, [string]$Kind, [object[]]$Changes, [int]$ExitCode) {
     [ordered]@{
         schema   = 1
         at       = (Get-Date).ToUniversalTime().ToString('o')
         kind     = $Kind
         exitCode = $ExitCode
+        committed = $script:ReviewCommitted
         changes  = @($Changes)
     } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $File -Encoding UTF8
 }
@@ -400,7 +517,7 @@ if ($TestWindowsSandbox) {
     $testMode = if ($WindowsSandbox -eq 'None') { 'Headless' } else { $WindowsSandbox }
     $rc = Invoke-WsbSelfTest (Join-Path $DataDir 'state') $testMode
     if ($Pause) { [void](Read-Host 'Press Enter to close') }
-    exit $rc
+    Exit-Launcher $rc
 }
 
 # ---- Tools for Windows Sandbox (no project, no container) ----------------------------------
@@ -444,7 +561,7 @@ if (-not $ConfigVolume) { $ConfigVolume = "$($Agent.id)-config-$Id" }
 $StateDir = Join-Path $DataDir 'state'
 # -Status changes nothing, and the extension asks it about the home folder when no project is open.
 if (-not $Status -and "$DataDir\".StartsWith("$($Project.TrimEnd('\'))\", [StringComparison]::OrdinalIgnoreCase)) {
-    throw "The data folder $DataDir is inside the project, where the agent could change it. Choose another one in the puddibox Settings tab."
+    throw "The data folder $DataDir is inside the project, where the agent could change it. Choose another one in the puddibox Settings page."
 }
 # Earlier versions kept the state in %LOCALAPPDATA%\claude-sandbox. Move this project's files once.
 $OldStateDir = Join-Path $env:LOCALAPPDATA 'claude-sandbox'
@@ -509,7 +626,7 @@ if ($Status) {
         images        = [ordered]@{ agent = $Image; egressProxy = $ProxyImage; apiProxy = $ApiProxyImage }
         lastReview    = $last
         # What this launcher can do, so that the extension never passes an unknown parameter.
-        features      = @('gui', 'windowsSandboxAsk', 'install', 'winTools', 'providers', 'webTools', 'attachShell')
+        features      = @('gui', 'windowsSandboxAsk', 'install', 'winTools', 'providers', 'webTools', 'attachShell', 'briefCheck', 'cleanCache')
         webTools      = [bool](Get-WebTools)
         stateDir      = (Join-Path $StateDir $Id)
         windowsSandbox = [ordered]@{
@@ -532,8 +649,8 @@ if ($Status) {
         Write-Host "Agent program:  $($Agent.name)"
         Write-Host "Token stored:   $stored"
         Write-Host "Web tools:      $(if ($info.webTools) { 'allowed' } else { 'blocked' })"
-        Write-Host "Review pending: $($info.reviewPending)"
-        if ($last) { Write-Host "Last review:    $($last.at), $(@($last.changes).Count) change(s)" }
+        Write-Host "Check pending:  $($info.reviewPending)"
+        if ($last) { Write-Host "Last check:     $($last.at), $(@($last.changes).Count) change(s)" }
         Write-Host "Images:         $Image, $ProxyImage, $ApiProxyImage"
         $w = $info.windowsSandbox
         Write-Host "Windows Sandbox: available=$($w.wsbAvailable), running=$($w.running), lock held by: $(if ($w.lockHeldBy) { $w.lockHeldBy } else { '-' })"
@@ -558,7 +675,7 @@ if ($Shell -and (Invoke-WslcQuiet exec $AgentName /bin/true)) {
     $rc = $LASTEXITCODE
     # The exit code is that of the last command typed; only a failed start is worth keeping open.
     if ($Pause -and $rc -ne 0) { [void](Read-Host "Shell ended (exit code $rc). Press Enter to close") }
-    exit $rc
+    Exit-Launcher $rc
 }
 
 # ---- Install something in the running sandbox ---------------------------------------------
@@ -637,7 +754,7 @@ if ($Install -or $RootShell) {
         $mutex.Dispose()
     }
     if ($Pause -and $rc -ne 0) { [void](Read-Host "It failed (exit code $rc). Press Enter to close") }
-    exit $rc
+    Exit-Launcher $rc
 }
 
 # One sandbox per project at a time. A stopped leftover can be removed; a running one cannot
@@ -668,7 +785,7 @@ if ($token) {
     $format = Get-CredentialFormat $Agent $token
     if (-not $format) { throw "The stored key '$TokenTarget' does not fit $($Agent.name). Run -SetToken again." }
 } elseif (-not $Shell) {
-    throw "No token or API key for $($Agent.name) is stored. Store it in the puddibox Settings tab, or run .\claude-box.ps1 -Provider $($Agent.id) -SetToken."
+    throw "No token or API key for $($Agent.name) is stored. Store it in the puddibox Settings page, or run .\claude-box.ps1 -Provider $($Agent.id) -SetToken."
 }
 $TokenMode = [bool]$token
 $WebTools = [bool](Get-WebTools)
@@ -714,7 +831,7 @@ if (-not $gitIsDir -and -not $GitWritable) {
     } else {
         'the project has no .git folder; the agent could create one'
     }
-    throw "Refusing to start: $why. Windows git then runs commands from that git config. Pass -GitWritable to accept this risk, and read the review after the session."
+    throw "Refusing to start: $why. Windows git then runs commands from that git config. Pass -GitWritable to accept this risk, and read the list after the session."
 }
 $gitReadOnly = $gitIsDir -and -not $GitWritable
 
@@ -756,13 +873,16 @@ $ApiUrl = "http://${ApiName}:8080"
 $NoProxy = "localhost,127.0.0.1"
 if ($TokenMode) { $NoProxy += ",$ApiName" }
 
-# ---- Review left over from a session that was killed without teardown ---------------------
+# ---- Check left over from a session that was killed without teardown ----------------------
+# Always the full list: the report of this session replaces the saved one.
 
 New-Item -ItemType Directory -Force -Path $StateDir | Out-Null
 $leftoverChanges = @()
 if (Test-Path -LiteralPath $PendingReview) {
-    $leftoverChanges = @(Show-ReviewReport (Read-ReviewSnapshot $PendingReview) (Get-ReviewSnapshot $Project) `
-        "The previous session ended without a review. Changes since its start (your own edits included):")
+    $old = Read-ReviewSnapshot $PendingReview
+    $leftoverChanges = @(Show-ReviewReport $old (Get-ReviewSnapshot $Project) `
+        "The previous session ended without a check. Changes since its start (your own edits included):" `
+        ($old['?git'] -eq 'read-only' -and $gitReadOnly))
     Save-LastReview $LastReview 'leftover' $leftoverChanges -1
 }
 
@@ -794,6 +914,8 @@ function Get-PuddiboxLabel([string]$Role) {
 # ---- Start -------------------------------------------------------------------------------
 
 $before = Get-ReviewSnapshot $Project
+# "?" cannot be in a file name. The next start reads this if the session ends without a check.
+$before['?git'] = $(if ($gitReadOnly) { 'read-only' } else { 'writable' })
 $before | ConvertTo-Json -Depth 2 | Set-Content -LiteralPath $PendingReview -Encoding UTF8
 Write-Timing 'snapshot'
 
@@ -807,7 +929,7 @@ try {
     # Both proxies start on the default (internet) network, then join the internal one. Their
     # ready waits overlap, so the start takes as long as the slower proxy, not the sum.
     $egressLabels = Get-PuddiboxLabel egress
-    wslc run -d --name $ProxyName @egressLabels -e "PROXY_ALLOW_DOMAINS=$($domains -join ' ')" $ProxyImage | Out-Null
+    $proxyIds = @(wslc run -d --name $ProxyName @egressLabels -e "PROXY_ALLOW_DOMAINS=$($domains -join ' ')" $ProxyImage | Select-Object -Last 1)
     Assert-Wslc "proxy run"
     Write-Timing 'egress proxy run'
 
@@ -820,7 +942,7 @@ try {
         try {
             $env:API_CREDENTIAL = $token
             $apiLabels = Get-PuddiboxLabel api
-            wslc run -d --name $ApiName @apiLabels -e API_CREDENTIAL -e API_PROFILE $ApiProxyImage | Out-Null
+            $proxyIds += wslc run -d --name $ApiName @apiLabels -e API_CREDENTIAL -e API_PROFILE $ApiProxyImage | Select-Object -Last 1
             Assert-Wslc "API proxy run"
         } finally {
             $env:API_CREDENTIAL = $null
@@ -828,6 +950,9 @@ try {
         }
         Write-Timing 'api proxy run'
     }
+    # Without it the session still works, and this launcher cleans up as before.
+    try { $null = Start-ProxyGuard $PID $AgentName $proxyIds }
+    catch { Write-Warning "The cleanup process did not start: $_. Close this window only after the session ended." }
 
     wslc network connect $NetName $ProxyName; Assert-Wslc "proxy network connect"
     if ($TokenMode) { wslc network connect $NetName $ApiName; Assert-Wslc "API proxy network connect" }
@@ -969,23 +1094,23 @@ finally {
     $reviewChanges = @()
     $reviewFailed = $false
     try {
-        $reviewChanges = @(Show-ReviewReport $before (Get-ReviewSnapshot $Project) "This session created or changed files that Windows would run without you reading them:")
+        $reviewChanges = @(Show-ReviewReport $before (Get-ReviewSnapshot $Project) "This session created or changed files that Windows would run without you reading them:" $gitReadOnly ([bool]$BriefCheck))
         Save-LastReview $LastReview 'session' $reviewChanges $exitCode
         Remove-Item -LiteralPath $PendingReview -Force
     } catch {
         $reviewFailed = $true
-        Write-Warning "Review failed: $_. It runs again at the next start for this project."
+        Write-Warning "The check for changed files failed: $_. It runs again at the next start for this project."
     }
 }
-# -Pause waits only when there is something to read: review changes, a failed review, or an
+# -Pause waits only when there is something to read: a printed list, a failed check, or an
 # unusual exit. 0 = the agent exited, 130 = Ctrl+C, 137/143 = stopped (SIGKILL/SIGTERM).
 # Errors before this point stop at the trap above.
 if ($Pause) {
-    if ($reviewChanges.Count -or $leftoverChanges.Count -or $reviewFailed -or $exitCode -notin 0, 130, 137, 143) {
+    if ($script:ReviewListed -or $leftoverChanges.Count -or $reviewFailed -or $exitCode -notin 0, 130, 137, 143) {
         [void](Read-Host "Session ended (exit code $exitCode). Press Enter to close")
     } else {
-        Write-Host "Session ended (exit code $exitCode). No review findings; this window closes in 5 s."
+        Write-Host "Session ended (exit code $exitCode). This window closes in 5 s."
         Start-Sleep -Seconds 5
     }
 }
-exit $exitCode
+Exit-Launcher $exitCode

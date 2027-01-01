@@ -3,6 +3,7 @@
 :root {
   --bg: #1a1b1d;
   --field: #131416;
+  --panel: #131416;
   --raised: #282b2f;
   --hover: #363a40;
   --line: #2f3236;
@@ -25,8 +26,10 @@
 .theme-vscode {
   --bg: var(--vscode-editor-background);
   --field: var(--vscode-input-background, var(--vscode-editor-background));
-  --raised: var(--vscode-button-secondaryBackground);
-  --hover: var(--vscode-list-hoverBackground);
+  /* Many themes give the editor, the side bar and the fields one colour, so surfaces get a tint of the text. */
+  --panel: color-mix(in srgb, var(--vscode-foreground) 5%, var(--vscode-editor-background));
+  --raised: var(--vscode-button-secondaryBackground, color-mix(in srgb, var(--vscode-foreground) 14%, var(--vscode-editor-background)));
+  --hover: color-mix(in srgb, var(--vscode-foreground) 20%, var(--vscode-editor-background));
   --line: var(--vscode-panel-border, var(--vscode-widget-border, rgba(128, 128, 128, 0.35)));
   --edge: var(--vscode-input-border, var(--vscode-widget-border, rgba(128, 128, 128, 0.5)));
   --text: var(--vscode-foreground);
@@ -34,7 +37,7 @@
   --accent: var(--vscode-textLink-foreground);
   --accent-hover: var(--vscode-textLink-activeForeground);
   --on-accent: var(--vscode-button-foreground);
-  --chosen: var(--vscode-list-inactiveSelectionBackground);
+  --chosen: color-mix(in srgb, var(--vscode-textLink-foreground) 18%, var(--vscode-editor-background));
   --ok: var(--vscode-testing-iconPassed, #73c991);
   --warn: var(--vscode-editorWarning-foreground, #cca700);
   --danger: var(--vscode-errorForeground, #f48771);
@@ -46,6 +49,9 @@
 body.vscode-light.theme-vscode,
 body.vscode-high-contrast-light.theme-vscode {
   color-scheme: light;
+  --ok: #2a7f48;
+  --warn: #8f6600;
+  --danger: #c0302b;
 }
 
 * {
@@ -114,6 +120,10 @@ textarea {
   font-size: 12px;
 }
 code {
+  color: inherit;
+  background: none;
+  padding: 0;
+  border-radius: 0;
   overflow-wrap: anywhere;
 }
 [hidden] {
@@ -479,14 +489,147 @@ button.shot,
   border-radius: 4px;
   margin: 0;
 }
-/* The proposed commit: the text of the agent as it will be in git. */
-.commit .title {
-  overflow-wrap: anywhere;
-}
+/* The text of a proposed commit, as it will be in git. */
 .commit .body {
   margin: 0;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   max-height: 120px;
   overflow: auto;
+}
+
+/* One order everywhere: text on the left, buttons on the right, the main one last. The button that refuses is alone
+   on the left. */
+.title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px 10px;
+  min-height: 42px;
+  padding: 6px 14px;
+  min-width: 0;
+  flex: none;
+}
+.title-row > b {
+  font-size: 14px;
+  flex: 0 1 auto;
+}
+.title-row > span {
+  /* A title that loses a fraction of a pixel already gets its "...", so the text beside it gives way first. */
+  flex: 0 100000 auto;
+}
+.title-row > button,
+.title-row > .menu {
+  flex: none;
+}
+/* Also in a second line the actions are on the right. */
+.row.ends {
+  width: 100%;
+  justify-content: flex-end;
+}
+.row.ends > .refuse {
+  margin-right: auto;
+}
+.item .stack > span {
+  white-space: normal;
+}
+.req.calm {
+  background: var(--raised);
+  border-bottom-color: var(--edge);
+}
+.count {
+  color: var(--on-accent);
+  background: var(--danger);
+  border-radius: 9px;
+  padding: 0 7px;
+  font-size: 12px;
+  font-weight: 700;
+  flex: none;
+}
+.theme-vscode .count {
+  color: var(--bg);
+}
+.row.status {
+  flex-wrap: nowrap;
+}
+.item > .dot,
+.item > .clock {
+  flex: none;
+  white-space: nowrap;
+}
+.lead {
+  padding: 4px 14px 8px;
+}
+.sess {
+  display: flex;
+  gap: 8px;
+  padding: 6px 14px;
+  min-width: 0;
+}
+.sess .row {
+  justify-content: flex-end;
+}
+.menu.labelled {
+  display: inline-block;
+}
+.menu.labelled > summary {
+  background: var(--raised);
+  border-radius: 4px;
+  padding: 4px 10px;
+  font-weight: 600;
+}
+.menu.labelled > summary:hover {
+  background: var(--hover);
+}
+
+/* Settings: what it is on the left, its controls on the right. */
+.fields {
+  padding: 0 14px 12px;
+}
+.field,
+.entry {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 16px;
+  padding: 9px 0;
+  border-bottom: 1px solid var(--line);
+}
+.field > .name {
+  flex: 1 1 150px;
+}
+.field > .row {
+  flex: 0 1 auto;
+  max-width: 100%;
+  margin-left: auto;
+  justify-content: flex-end;
+}
+.field .cut {
+  max-width: 220px;
+}
+.field select {
+  min-width: 110px;
+  max-width: 100%;
+}
+.field small,
+.hint {
+  color: var(--muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.wsb {
+  display: grid;
+  gap: 8px;
+  padding: 9px 0;
+  border-bottom: 1px solid var(--line);
+}
+.wsb > .row {
+  justify-content: flex-end;
+}
+.name {
+  display: grid;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.name code {
+  color: var(--muted);
 }

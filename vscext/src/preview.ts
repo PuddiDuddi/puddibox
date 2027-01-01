@@ -37,20 +37,33 @@ export function parseListeners(text: string): { open: number[]; loopback: number
   return { open: [...open].sort((a, b) => a - b), loopback: [...loopback].filter((p) => !open.has(p)) };
 }
 
-/** Flags that leave the browser one reachable address: 127.0.0.1:<port>. */
+/**
+ * Flags that leave the browser one reachable address: 127.0.0.1:<port>. With a proxy the browser
+ * looks up no names itself. Not --host-resolver-rules: Chromium shows a warning bar for it.
+ */
 export function browserArgs(port: number, profile: string): string[] {
   return [
     `--user-data-dir=${profile}`,
     // Everything goes to a proxy that does not exist (port 1), also loopback, except our port.
     '--proxy-server=http://127.0.0.1:1',
     `--proxy-bypass-list=<-loopback>;127.0.0.1:${port}`,
-    '--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1',
     '--disable-quic',
     // guard() needs it. The browser exits when the pipe closes, so it never runs unguarded.
     '--remote-debugging-pipe',
     '--no-first-run', '--no-default-browser-check', '--disable-extensions', '--disable-sync',
     '--disable-background-mode', '--disable-background-networking', '--disable-component-update',
   ];
+}
+
+/**
+ * A new profile whose DNS goes only to a server that does not exist (port 1), without a fallback to
+ * the DNS of Windows. WebRTC looks up names past the proxy; this stops it also if NO_UDP fails.
+ */
+export function makeProfile(): string {
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), PROFILE_PREFIX));
+  const dns = { mode: 'secure', templates: 'https://127.0.0.1:1/dns-query' };
+  fs.writeFileSync(path.join(profile, 'Local State'), JSON.stringify({ dns_over_https: dns }));
+  return profile;
 }
 
 // WebRTC sends UDP past the proxy, and no flag or profile setting stops it (tested with Edge).
@@ -251,7 +264,7 @@ async function show(s: SessionInfo, watcher: SessionWatcher, wanted?: number): P
     throw new Error((join.stderr || join.stdout).trim().slice(0, 300));
   }
   await waitForServer(host);
-  const profile = fs.mkdtempSync(path.join(os.tmpdir(), PROFILE_PREFIX));
+  const profile = makeProfile();
   const child = spawn(browser.exe, [...browserArgs(host, profile), 'about:blank'], { shell: false, stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] });
   const p: Preview = { id: s.id, port, container, browser: child, profile };
   current = p;

@@ -6,7 +6,9 @@ import { getExtraDomains } from '../allowlist';
 import { covers } from '../domains';
 import { sessionDomains } from '../sessionDomains';
 import { HostChecks, hostChecks } from '../hostChecks';
-import { parseProxyLog } from '../proxyLog';
+import { Minutes, lastHour, parseProxyLog } from '../proxyLog';
+import { Disk, disk } from '../disk';
+import { usageNow } from '../usage';
 import { ApiLog, parseApiLog } from '../apiLog';
 import { isInternetOpen } from '../internet';
 import { sessionName } from '../names';
@@ -14,20 +16,20 @@ import { isStarting } from '../starting';
 import { lastUpdate, updatedText } from '../updates';
 import { agentInImage, agentName, chosenProvider } from '../provider';
 import { WebServers, previewPort, webServers } from '../preview';
-import { FileChange, gitPath, listChanges } from '../gitChanges';
+import { changedPaths, gitPath } from '../gitChanges';
+import { trackedPaths } from '../gitCommit';
 import { ReviewState, reviewState } from '../review';
 import { dataDir, isLocalFolder } from '../home';
-import { isChange, openAlerts } from '../reviewState';
+import { allChanges, markChecked, openAlerts } from '../reviewState';
 import { access, WsbMode, getWsbMode } from '../wsbMode';
 import { currentProjectPath, getProjectStatus, isApiDomain, launcherPath, statusError } from '../launcher';
 import { runWslc } from '../wslc';
+import { proxyState } from '../sessions';
 import { LastReview, ProjectStatus, ReviewChange, SessionInfo, SessionMode, SessionWatcher } from '../types';
 
-/** Files listed in the page; "Review all" always opens every change. */
-const MAX_FILES = 500;
 /** Lines of the log that are read; older requests drop out of the counts. */
 const LOG_LINES = 2000;
-const API_LOG_LINES = 400;
+const API_LOG_LINES = 2000;
 
 export type VolumeKind = 'config' | 'venv' | 'uvCache';
 export const VOLUME_KINDS: readonly VolumeKind[] = ['config', 'venv', 'uvCache'];
@@ -38,14 +40,20 @@ export interface DockState {
   wide?: boolean;
   /** The side bar is on screen. */
   sidebar?: boolean;
-  /** A commit that the agent proposed. */
-  commit?: ReviewState;
+  /** Everything that differs from the last commit. Absent without changes, or without a git repository in the folder. */
+  review?: ReviewState;
   /** What a start still needs; absent while a session runs. Undefined done: could not be checked. */
   setup?: SetupStep[];
   /** The last session of this project that the launcher reviewed. */
-  lastSession?: { when: string; flagged: number; leftover: boolean };
+  lastSession?: { when: string; flagged: number; leftover: boolean; /** Files that the check left out, because they were committed. */ committed: number };
   /** From the log of the egress proxy of the running session: hosts it denied, and requests per host. */
-  net?: { blocked: { domain: string; count: number }[]; requests: [string, number][] };
+  net?: { blocked: { domain: string; count: number }[]; requests: [string, number][]; /** Connections per minute of the last hour, per host. */ flow: [string, Minutes][]; /** Bytes sent to each host: in total, and per minute of the last hour. */ sent: [string, number, Minutes][] };
+  /** Subscription usage: percent, and when the window ends (ms). A window that ended has no values yet. */
+  usage?: { at: number; fiveHour?: { percent: number; resets: number }; sevenDay?: { percent: number; resets: number } };
+  /** The disk file of wslc and its drive. */
+  disk?: Disk;
+  /** Provider web search and fetch for this project. Absent with an older launcher. */
+  webTools?: boolean;
   /** Requests of the running session to the API of the agent, from the log of the API proxy. */
   api?: ApiLog;
   /** Version of the running extension code. */
@@ -64,14 +72,14 @@ export interface DockState {
   web?: WebServers & { previewPort?: number };
   /** Whether the running session reaches every site. Absent when unknown or without a session. */
   internetOpen?: boolean;
+  /** The agent and its two proxies: of this project, and of every other one where something runs. This project comes first. */
+  containers?: { name: string; mine: boolean; agent: boolean; api: boolean; egress: boolean; /** The session has no key, so it needs no API proxy. */ noKey?: boolean; /** The proxies run without the agent. */ proxies?: 'starting' | 'stopping' | 'left' }[];
   /** All running sessions, the one of this project first. */
   sessions: { id: string; name: string; path?: string; mode: SessionMode; provider: string; image?: string; internet?: boolean; since?: string; agent: string; mine: boolean; canOpen: boolean }[];
   /** The chosen agent. Absent with an older launcher. */
   provider?: { id: string; name: string; inImage: boolean; asks: boolean };
   providers?: { id: string; name: string }[];
-  /** Uncommitted changes. Absent without a git repository in the project folder. */
-  changes?: { total: number; files: FileChange[] };
-  /** Open alerts of the last review (checked or deleted ones are gone). */
+  /** Open findings of the check after the session that are not in `review`: what Git does not list. */
   alerts?: {
     when: string;
     kind: 'session' | 'leftover';
@@ -146,6 +154,32 @@ export function changePath(project: string, rel: string): string | undefined {
   const full = path.resolve(root, rel);
   return full.toLowerCase().startsWith(root.toLowerCase() + path.sep) ? full : undefined;
 }
+
+/**
+ * The open findings of the last check that no commit can hold. A file that Git lists is in the review of the
+ * changes, so it is not shown twice. One that Git listed and that is now in the index without a change was
+ * committed by the user: the launcher sets inGit only when the agent could not write .git.
+ */
+export async function outsideGit(ctx: vscode.ExtensionContext, project: string, r: LastReview): Promise<ReviewChange[]> {
+  // A file that is gone cannot run. It is listed again if it comes back.
+  const open = openAlerts(ctx, project, r).filter((c) => {
+    const full = changePath(project, c.path);
+    return !full || entryKind(full) !== 'missing';
+  });
+  const listed = open.length ? await changedPaths(project) : undefined;
+  if (!listed) return open;
+  const inReview = new Set(listed.map((f) => f.path));
+  const rest = open.filter((c) => !inReview.has(slashes(c.path)));
+  const maybe = rest.filter((c) => c.inGit === true).map((c) => slashes(c.path));
+  const git = maybe.length ? await gitPath() : undefined;
+  if (!git) return rest;
+  const done = new Set(await trackedPaths(git, project, maybe).catch(() => []));
+  const committed = rest.filter((c) => c.inGit === true && done.has(slashes(c.path)));
+  if (!committed.length) return rest;
+  await markChecked(ctx, project, r.at, committed.map((c) => c.path));
+  return rest.filter((c) => !committed.includes(c));
+}
+const slashes = (p: string): string => p.replace(/\\/g, '/');
 
 export function reviewWhen(r: LastReview): string {
   const at = new Date(r.at);
@@ -233,7 +267,18 @@ async function network(egress: string, domains: string[], open: boolean): Promis
     .filter(([d]) => !covers(domains, d) && !isApiDomain(d))
     .map(([domain, count]) => ({ domain, count }))
     .sort((a, b) => b.count - a.count || a.domain.localeCompare(b.domain));
-  return { blocked, requests: [...log.allowed] };
+  const now = Date.now();
+  const flow = [...log.flow].map(([host, m]): [string, Minutes] => [host, lastHour(m, now)]).filter(([, m]) => m.length);
+  const sent = [...log.sent].map(([host, m]): [string, number, Minutes] => [host, [...m.values()].reduce((a, b) => a + b, 0), lastHour(m, now)]);
+  return { blocked, requests: [...log.allowed], flow, sent };
+}
+
+function usage(): DockState['usage'] {
+  const u = usageNow();
+  if (!u) return undefined;
+  const part = (w: { utilization: number; resetsAt: number } | undefined) =>
+    w && w.resetsAt * 1000 > Date.now() ? { percent: Math.round(Math.min(Math.max(w.utilization, 0), 1) * 100), resets: w.resetsAt * 1000 } : undefined;
+  return { at: u.observedAt, fiveHour: part(u.fiveHour), sevenDay: part(u.sevenDay) };
 }
 
 /** Git checks the project folder itself; the launcher refuses a project without its own .git folder. */
@@ -297,6 +342,12 @@ export async function buildDockState(ctx: vscode.ExtensionContext, watcher: Sess
   const folders = new Set<string>([project]);
   for (const s of running) if (s.projectPath) folders.add(s.projectPath);
   base.launcherInProject = [...folders].find((f) => isInside(launcherPath(), f));
+  base.containers = [...new Set([st.id, ...watcher.parts.filter((p) => p.running).map((p) => p.id)])].map((id) => {
+    const up = (role: string) => watcher.parts.some((p) => p.id === id && p.role === role && p.running), s = running.find((x) => x.id === id);
+    // Proxies do not know their folder; the id is its name and a hash.
+    const name = id === st.id ? base.project!.name : sessionName(ctx, id, s?.projectPath ? path.basename(s.projectPath) : id.replace(/-[0-9a-f]{8}$/, ''));
+    return { name, mine: id === st.id, agent: up('agent'), api: up('api'), egress: up('egress'), noKey: s?.auth === 'none' || undefined, proxies: proxyState(watcher.parts, id, watcher.ended.get(id)) };
+  }).sort((a, b) => Number(b.mine) - Number(a.mine) || Number(b.proxies === 'left') - Number(a.proxies === 'left') || a.name.localeCompare(b.name));
   if (mine) {
     const rows: [string, string | undefined][] = [['agent', mine.agentContainer], ['api', mine.apiContainer], ['egress', mine.egressContainer]];
     base.session = {
@@ -313,10 +364,10 @@ export async function buildDockState(ctx: vscode.ExtensionContext, watcher: Sess
   shownReview = undefined;
   const r = st.lastReview;
   if (r && typeof r.at === 'string') {
-    const changes = (Array.isArray(r.changes) ? r.changes : []).filter(isChange);
-    base.lastSession = { when: reviewWhen(r), flagged: openAlerts(ctx, project, r).length, leftover: r.kind === 'leftover' };
+    const changes = allChanges(ctx, project, r);
+    const open = await outsideGit(ctx, project, r);
+    base.lastSession = { when: reviewWhen(r), flagged: open.length, leftover: r.kind === 'leftover', committed: typeof r.committed === 'number' ? r.committed : 0 };
     shownReview = { project, review: r, changes };
-    const open = openAlerts(ctx, project, r);
     if (open.length) {
       base.alerts = {
         when: reviewWhen(r),
@@ -326,7 +377,7 @@ export async function buildDockState(ctx: vscode.ExtensionContext, watcher: Sess
           const entry = full ? entryKind(full) : 'missing';
           return {
             change: c.change === 'changed' ? 'changed' : 'added',
-            path: c.path.replace(/\\/g, '/'),
+            path: slashes(c.path),
             detail: typeof c.detail === 'string' ? c.detail.slice(0, 300) : '',
             reason: typeof c.reason === 'string' && c.reason ? c.reason.slice(0, 200) : 'Windows can run or trust this file.',
             entry,
@@ -337,13 +388,13 @@ export async function buildDockState(ctx: vscode.ExtensionContext, watcher: Sess
     }
   }
 
-  const changes = await listChanges(project);
-  if (changes) base.changes = { total: changes.length, files: changes.slice(0, MAX_FILES) };
-
-  base.commit = await reviewState(project);
+  base.review = await reviewState(project, r?.at);
 
   base.volumes = VOLUME_KINDS.map((k) => ({ kind: k, name: st.volumes[k], removable: idle }));
   base.tokenStored = st.tokenStored;
+  base.usage = usage();
+  base.disk = await disk(force);
+  if (base.features?.includes('webTools')) base.webTools = st.webTools === true;
   base.providers = st.providers?.map((p) => ({ id: p.id, name: p.name }));
 
   if (force || !imageCache || Date.now() - imageCache.at > IMAGE_TTL_MS) imageCache = { at: Date.now(), value: await listImages() };

@@ -4,6 +4,8 @@ import * as vscode from 'vscode';
 import { STANDARD_IMAGE, editAgentImage, getAgentImage, imageOfFile, imageRef } from './agentImage';
 import { getExtraDomains, registerAllowlist } from './allowlist';
 import { anyScreenVisible, refreshDock } from './dock/view';
+import { outsideGit } from './dock/data';
+import { carryOver } from './reviewState';
 import { access,getWsbMode } from './wsbMode';
 import { isInternetOpen, setInternet } from './internet';
 import { sessionName } from './names';
@@ -137,6 +139,8 @@ async function launchSession(ctx: vscode.ExtensionContext, watcher: SessionWatch
  }else if(wsb!=='None' && access(ctx,project)==='Always')args.push('-WindowsSandbox',wsb);
   const image = getAgentImage(ctx, project);
   if (image !== STANDARD_IMAGE) args.push('-Image', imageRef(image));
+  if (st?.features?.includes('briefCheck')) args.push('-BriefCheck');
+  if (st?.lastReview) await carryOver(ctx, project, st.lastReview.at, await outsideGit(ctx, project, st.lastReview));
   const shown = st ? sessionName(ctx, st.id, name) : name;
   const agent = st ? agentName(st, st.provider ?? 'claude') : 'Agent';
   const title = kind === 'bypass' ? `${agent} (bypass): ${shown}` : kind === 'shell' ? `Sandbox shell: ${shown}` : `${agent}: ${shown}`;
@@ -170,8 +174,8 @@ async function stopSession(watcher: SessionWatcher, s: SessionInfo): Promise<voi
       modal: true,
       detail: 'Stop: the agent gets SIGTERM and 10 s to exit, then SIGKILL.\n'
         + 'Kill now: SIGKILL at once, for a session that hangs.\n\n'
-        + 'In both cases the launcher window removes the proxies and shows the review of changed files. '
-        + 'Do not close that window before it finishes, or the review stays pending until the next start.',
+        + 'In both cases the launcher window removes the proxies and checks for new files that Windows can run. '
+        + 'Do not close that window before it finishes, or the check waits until the next start.',
     },
     'Stop',
     'Kill now'

@@ -1,6 +1,6 @@
-// The puddibox page: tabs Now, Network, Image and Settings. "Now" and the header come from now.js
-// (the same state as the side bar), the other tabs from studio.ts. Text from outside is set with
-// textContent only.
+// The puddibox page. Left: one entry per page with its state, see status.js. Middle: the page. Right: the queue,
+// which can be folded. Session is in session.js, Changes and the queue are in queue.js, the rest is here and
+// comes from studio.ts. Text from outside is set with textContent only.
 const api = acquireVsCodeApi(),
   root = document.querySelector('#studio');
 const send = (action, arg) => api.postMessage({ action, arg });
@@ -26,7 +26,9 @@ const btn = (label, fn, cls = '', disabled = false) => {
 const space = () => h('i.grow'),
   row = (...a) => h('div.row', ...a),
   hint = (t) => h('p.hint', t);
-const { head, block, tail } = pb;
+const { block, tail, title: titleRow, ends, plural } = pb;
+const { selectOf } = pbSettings;
+pbSettings.send = setting;
 const few = (list) => (list.length > 6 ? list.slice(0, 5).join(', ') + ' and ' + (list.length - 5) + ' more' : list.join(', '));
 /** Redraws the chips of a long field without a jump: at the end after adding, else where the user was. */
 function redraw(field, input, items) {
@@ -37,10 +39,14 @@ function redraw(field, input, items) {
 }
 const label = (n) => (n === 'local' ? 'Standard' : n);
 let s,
-  page = 'now',
+  page = 'session',
+  /** The queue is folded. */
+  shut = false,
+  /** What the network page shows: the domains or the API requests; the minute chosen in its graph. */
+  netView = 'domains',
+  chosenMinute,
   prefs,
   net,
-  netNote,
   verdicts = {},
   said = '',
   onChecked,
@@ -48,12 +54,9 @@ let s,
   findTimer,
   domainDraft = '',
   savingDomains = false,
-  savingWeb = false,
   maxed = false,
   build,
   dates = {},
-  error = '',
-  logsOpen = false,
   dirty = false;
 let tools = [],
   files = [],
@@ -68,71 +71,258 @@ let tools = [],
   received = false,
   checking = false;
 
-const headerBox = h('header.top'),
-  bannerBox = h('div.banners'),
-  bodyBox = h('div.body');
-root.replaceChildren(headerBox, bannerBox, bodyBox);
+const railBox = h('nav.rail'),
+  bodyBox = h('main.page'),
+  queueBox = h('aside.queue');
+root.replaceChildren(railBox, bodyBox, queueBox);
 pb.root = root;
 
-const TABS = [['now', 'Now'], ['network', 'Network'], ['image', 'Image'], ['settings', 'Settings']];
-function renderHead() {
-  const v = pbNow.header();
-  const menuOpen = !!headerBox.querySelector('.menu[open]');
-  const title = h('h1.cut', v.name);
-  title.title = v.path || v.name;
-  headerBox.replaceChildren(
-    title,
-    v.state ? h('span.state.cut.' + v.state.cls, v.state.text) : '',
+const PAGES = { session: 'Session', changes: 'Changes', screen: 'Screen', network: 'Network', image: 'Image', settings: 'Settings' };
+/** The normal line of a page: a colour and a few words. */
+const LINES = {
+  session: (v) => {
+    const st = logic.status(v, {});
+    return [{ ok: 'ok', warn: 'wait', danger: 'need' }[v.internetOpen ? 'ok' : st.cls] || 'off', st.text.replace(' · all sites open', '')];
+  },
+  changes: (v) => {
+    const r = v.review, left = logic.leftovers(v).length;
+    if (left) return ['need', left + ' outside Git'];
+    return r?.id ? ['wait', plural(r.chosen, 'file') + ' to review'] : r ? ['off', plural(r.total, 'file')] : ['off', 'None'];
+  },
+  screen: (v) => {
+    const { live, shots } = pb.screens(), port = v.web?.open[0];
+    return port ? ['ok', 'localhost:' + port] : live ? ['ok', 'Live view ready'] : ['off', shots.length ? plural(shots.length, 'screenshot') : 'No screenshots'];
+  },
+  network: (v) => (v.internetOpen ? ['need', 'All sites open'] : ['off', v.domains.length + ' open' + (v.net?.blocked.length ? ', ' + v.net.blocked.length + ' blocked' : '')]),
+  image: (v) => (v.images?.state === 'missing' ? ['need', 'Not built'] : v.updateDue ? ['wait', 'Updates available'] : ['off', v.agentImage ? label(v.agentImage.selected) : 'Unknown']),
+  settings: (v) => (v.tokenStored ? ['off', 'Key stored'] : ['need', 'No key']),
+};
+/** The full text of a result: a long error, or the output of a build. */
+let output;
+function showOutput(name, text) {
+  output?.box.remove();
+  const pre = h('pre', text()), d = h('dialog.output', h('div.block', h('b', name), pre, ends(btn('Close', () => d.remove(), 'primary'))));
+  output = { box: d, fresh: () => pre.replaceChildren(text()) };
+  d.onclose = () => d.remove();
+  document.body.append(d);
+  d.showModal();
+  pre.scrollTop = pre.scrollHeight;
+}
+function railEntry(key, v) {
+  const e = pbStatus.entry(key), [cls, text] = e ? [e.s, pbStatus.text(e)] : v && !v.problem && v.project ? LINES[key](v) : ['off', key === 'session' && v?.problem ? v.problem.title : ''];
+  const line = h('span', text);
+  if (e) line.dataset.job = e.n;
+  const does = e?.undo ? btn('Undo', e.undo, 'link') : e?.cancel ? btn('Cancel', e.cancel, 'quiet') : e?.output ? btn('Details', () => { if (e.s === 'fail') pbStatus.seen(e); showOutput(e.text, e.output); }, 'link') : e?.s === 'fail' ? btn('×', () => pbStatus.seen(e), 'quiet') : key === 'session' ? sessionButton(v) : '';
+  if (e?.s === 'fail' && !e.output) does.setAttribute('aria-label', 'Close');
+  const open = btn('', () => go(key), 'to');
+  open.setAttribute('aria-label', PAGES[key] + ', ' + text);
+  if (page === key) open.setAttribute('aria-current', 'page');
+  const state = h('span.s.' + cls, h('i'), line);
+  state.title = text;
+  const box = h('div.ar' + (page === key ? '.on' : ''), open, h('div.tx', h('b.cut', PAGES[key]), state), does ? h('span.x', does) : '');
+  box.dataset.page = key;
+  return box;
+}
+function sessionButton(v) {
+  if (!v?.project || v.starting) return '';
+  const on = !!v.session;
+  if (!on && logic.setupLeft(v).length) return '';
+  const b = btn(on ? '■' : '▶', () => (on ? act('stop') : startSession()), on ? 'quiet' : '');
+  b.title = on ? 'Stop session' : 'Start session';
+  b.setAttribute('aria-label', b.title);
+  return b;
+}
+const startSession = () => act(pb.bypass && pbQueue.state?.provider?.asks !== false ? 'startBypass' : 'start');
+function renderRail() {
+  const v = pbQueue.state, active = document.activeElement, at = railBox.contains(active) ? active.closest('.ar')?.dataset.page : undefined, was = active?.className;
+  railBox.replaceChildren(...Object.keys(PAGES).map((k) => railEntry(k, v)), h('i.grow'), btn([h('span', 'Search'), h('span', 'Ctrl+K')], openSearch, 'quiet find'));
+  if (at) [...railBox.querySelectorAll('[data-page="' + at + '"] button')].find((b) => b.className === was)?.focus({ preventScroll: true });
+}
+pbStatus.changed = () => {
+  renderRail();
+  output?.fresh();
+  // Switches that wait for an answer are drawn again with it.
+  if (page === 'session' || page === 'network') softBody();
+};
+pbStatus.tick(root);
+function renderQueue() {
+  const n = pbQueue.needs(), badge = h('span.badge' + (n ? '' : '.zero'), String(n)), place = queueBox.querySelector('[data-col]')?.scrollTop || 0;
+  const active = document.activeElement, keep = queueBox.contains(active) ? [...queueBox.querySelectorAll('button')].indexOf(active) : -1, label_ = active?.textContent;
+  queueBox.classList.toggle('shut', shut);
+  const fold = btn(shut ? [badge, h('em', 'Queue')] : '»', () => foldQueue(!shut), shut ? 'fold-all' : 'quiet');
+  fold.title = shut ? 'Show the queue' : 'Hide the queue';
+  fold.setAttribute('aria-label', fold.title);
+  const list = h('div.ql', shut ? '' : pbQueue.panel());
+  list.dataset.col = 'queue';
+  queueBox.replaceChildren(...(shut ? [fold] : [pb.grip('queue', 'Width of the queue'), h('div.qh', h('b', 'Queue'), badge, space(), fold), list]));
+  list.scrollTop = place;
+  const again = keep >= 0 && queueBox.querySelectorAll('button')[keep];
+  if (again && again.textContent === label_) again.focus({ preventScroll: true });
+}
+function foldQueue(on) {
+  shut = on;
+  send('layout', { name: 'shut', px: on ? 1 : 0 });
+  renderQueue();
+}
+pbQueue.open = () => {
+  if (shut) foldQueue(false);
+  queueBox.querySelector('button')?.focus();
+};
+pbQueue.shown = () => page;
+
+/** The top of a page: its name, and what can be done with all of it. */
+const header = (name, about, ...actions) => {
+  const t = h('h1.cut', name);
+  t.title = name;
+  return h('header.hd', t, about ? h('span.muted.cut', about) : '', space(), actions);
+};
+const area = (...kids) => {
+  const a = h('div.in', ...kids);
+  a.dataset.col = 'page';
+  return a;
+};
+/** One line of a list: what it is on the left, its controls on the right. */
+function line(name, about, ...controls) {
+  const t = h('span.cut', name), r = h('div.r', h('div.nm', t, about ? h('small', about) : ''), controls);
+  t.title = typeof name === 'string' ? name : '';
+  return r;
+}
+const toggle = (on, name, change, cls = '', disabled = false) => {
+  const b = btn([h('i')], change, 'sw' + (on ? ' on' : '') + (cls ? ' ' + cls : ''), disabled);
+  b.setAttribute('role', 'switch');
+  b.setAttribute('aria-checked', String(!!on));
+  b.setAttribute('aria-label', name);
+  return b;
+};
+const seg = (now, options, pick) => h('div.seg', options.map(([k, t]) => { const b = btn(t, () => pick(k), now === k ? 'on' : ''); b.setAttribute('aria-pressed', String(now === k)); return b; }));
+
+function renderSession() {
+  const v = pbQueue.state;
+  if (!v) return bodyBox.replaceChildren(h('p.empty.muted', 'Loading…'));
+  if (v.problem || !v.project) {
+    const p = v.problem;
+    return bodyBox.replaceChildren(header(p?.title || 'puddibox'), area(h('p.mono', p?.detail), ends(p?.settings ? pb.button('VS Code settings', 'openSettings') : '', pb.button('Retry', 'refresh', null, 'primary'))));
+  }
+  const menu = pb.moreMenu(v,
+    v.session || v.starting ? '' : v.lastSession ? pb.button('Continue last', 'continue', null, '', 'Continue the last conversation') : '',
+    pb.button(maxed ? 'Leave full screen' : 'Full screen', () => send('maximize'), null, '', 'Hides the puddibox side bar and other editor groups'),
+    pb.button('Minimize', () => minimize(), null, '', 'Back to the side bar'));
+  const next = h('span.next', 'Next session');
+  next.hidden = !pbSession.differs(v);
+  next.title = 'The settings below are for the next session. The running one keeps its own.';
+  const setup = logic.setupLeft(v).length;
+  const main = v.starting ? btn('Starting…', () => {}, 'primary', true) : v.session ? (v.terminalIntegrated ? pb.button('Open terminal', 'showTerminal') : '') : setup ? '' : btn('▶ Start session', startSession, 'primary');
+  const clean = v.containers?.some((c) => c.proxies === 'left') ? pb.button('Remove proxies', 'removeProxies', null, '', 'They still run without the agent. A new session removes them too.') : '';
+  const top = header(v.project.name, '', next, menu, clean, main);
+  top.firstChild.title = v.project.path;
+  if (setup) return bodyBox.replaceChildren(top, pbQueue.setup(v));
+  const dash = area(pbSession.dashboard(v));
+  dash.classList.add('dash');
+  dash.classList.toggle('idle', !v.session);
+  bodyBox.replaceChildren(top, dash);
+}
+Object.assign(pbSession, {
+  diffs: pbQueue.diffs,
+  screens: pb.screens,
+  go: (p, what) => {
+    if (what) shot = what;
+    go(p);
+  },
+  webTools: (on) => {
+    pbStatus.run('network', 'web', 'Saving');
+    send('webTools', on);
+  },
+  // The extension asks before it opens all sites.
+  internet: (on) => act('setInternet', on ? 'open' : 'allowlist'),
+});
+/** 'minimize' goes back to the side bar, 'close' only closes the page. */
+function minimize(action = 'minimize') {
+  const fn = () => send(action);
+  if (confirmDiscard(fn)) fn();
+}
+/** True when nothing is unsaved; else it asks, and runs fn after "Discard". */
+function confirmDiscard(fn) {
+  if (!dirty) return true;
+  const d = h(
+    'dialog',
     h(
-      'nav',
-      TABS.map(([key, text]) =>
-        btn([text, key === 'network' && v.blocked ? h('b', String(v.blocked)) : ''], () => go(key), 'tab' + (page === key ? ' on' : '')),
+      'div.block',
+      h('b', 'Discard unsaved changes?'),
+      hint('The image ' + label(s.name) + ' was edited and not built.'),
+      ends(
+        btn('Cancel', () => d.remove()),
+        btn(
+          'Discard',
+          () => {
+            d.remove();
+            dirty = false;
+            fn();
+          },
+          'red',
+        ),
       ),
     ),
-    space(),
-    h('div.row.actions', v.actions, btn(maxed ? 'Restore ↙' : 'Maximize ↗', () => send('maximize'), 'link quiet')),
   );
-  if (menuOpen) headerBox.querySelector('.menu')?.setAttribute('open', '');
-  const note = error
-    ? h(
-        'div.error',
-        h('p.grow', error),
-        btn('×', () => {
-          error = '';
-          render();
-        }, 'link'),
-      )
-    : '';
-  bannerBox.replaceChildren(...pbNow.banners(), note);
+  d.onclose = () => d.remove();
+  document.body.append(d);
+  d.showModal();
+  return false;
+}
+/** Redraws the page. Each column keeps its place, and a text field its cursor. */
+let later;
+function renderBody() {
+  clearTimeout(later);
+  const active = document.activeElement, inside = bodyBox.contains(active);
+  // Not under the hand: a slider that is moved, a menu that is open.
+  if (pb.dragging() || (inside && active.matches('input[type=range]:active'))) {
+    later = setTimeout(renderBody, 300);
+    return;
+  }
+  const places = new Map();
+  for (const e of bodyBox.querySelectorAll('[data-col]')) places.set(e.dataset.col, [e.scrollTop, e.scrollLeft]);
+  const keep = inside ? active.dataset.keep : undefined,
+    range = keep && active.selectionStart != null ? [active.selectionStart, active.selectionEnd] : undefined,
+    menuOpen = !!bodyBox.querySelector('.hd .menu[open]');
+  const typing = inside && active.classList.contains('search');
+  slices[page] = sliceOf();
+  PAGE[page]();
+  for (const e of bodyBox.querySelectorAll('[data-col]')) [e.scrollTop, e.scrollLeft] = places.get(e.dataset.col) || [0, 0];
+  if (menuOpen) bodyBox.querySelector('.hd .menu')?.setAttribute('open', '');
+  if (typing) bodyBox.querySelector('input.search')?.focus({ preventScroll: true });
+  if (keep) {
+    const again = bodyBox.querySelector('[data-keep="' + CSS.escape(keep) + '"]');
+    again?.focus({ preventScroll: true });
+    if (again && range) again.setSelectionRange(...range);
+  }
   pb.tick();
 }
-/** Redraws the tab. Each column keeps its place; the diff starts at the top for another file. */
-function renderBody() {
-  const places = new Map();
-  const key = (e) => e.dataset.col + (e.dataset.col === 'view' ? e.querySelector('.bar .tail')?.title || '' : '');
-  for (const e of bodyBox.querySelectorAll('[data-col]')) places.set(key(e), e.scrollTop);
-  // A redraw keeps the cursor in the search and the domain field.
-  const typing = ['add', 'search'].find((c) => document.activeElement?.classList.contains(c));
-  if (page === 'now') bodyBox.replaceChildren(pbNow.body());
-  else if (page === 'network') renderNetwork();
-  else if (page === 'settings') renderSettings();
-  else linux();
-  for (const e of bodyBox.querySelectorAll('[data-col]')) e.scrollTop = places.get(key(e)) || 0;
-  if (typing) bodyBox.querySelector('input.' + typing)?.focus({ preventScroll: true });
-  pb.tick();
+const PAGE = {
+  session: renderSession,
+  changes: () => bodyBox.replaceChildren(pbQueue.state?.project ? pbQueue.changes(pbQueue.state) : h('p.empty.muted', 'Loading…')),
+  screen: () => renderScreen(),
+  network: () => renderNetwork(),
+  image: () => linux(),
+  settings: () => renderSettings(),
+};
+/** Draws the page unless the user is typing or choosing in it. */
+function softBody() {
+  const at = document.activeElement;
+  if (at && bodyBox.contains(at) && ['INPUT', 'SELECT', 'TEXTAREA'].includes(at.tagName) && !at.dataset.keep) return;
+  renderBody();
 }
 function render() {
-  renderHead();
+  renderRail();
+  renderQueue();
   renderBody();
 }
 pb.redraw = render;
 function go(p) {
   const windows = p === 'windows';
-  page = windows ? 'settings' : p;
-  error = '';
+  page = windows ? 'settings' : p in PAGES ? p : 'session';
+  chosenMinute = undefined;
+  if (page !== 'screen') closeLive();
   bodyBox.replaceChildren();
   render();
-  if (page === 'now') pbNow.select();
   if (page === 'network') send('network');
   if (page === 'settings') {
     setting('load');
@@ -140,124 +330,164 @@ function go(p) {
     if (windows) document.querySelector('#wintools')?.scrollIntoView();
   }
 }
-pbNow.go = go;
+// The graphs move on, also while nothing else changes.
+setInterval(() => {
+  if (['session', 'network'].includes(page) && pbQueue.state?.session && document.visibilityState === 'visible') softBody();
+}, 60000);
+pbQueue.go = go;
+pb.saveWidth = (name, px) => send('layout', { name, px });
 
-/** The part of the session state that a tab draws; only a change of it redraws the tab. */
+/** The part of the session state that a page draws; only a change of it redraws the page. */
 const slices = {};
-function dockChanged(kind) {
-  if (kind === 'diff') {
-    if (page === 'now') renderBody();
-    return;
-  }
-  const v = pbNow.state;
+function sliceOf() {
+  const v = pbQueue.state;
+  if (page === 'changes') return pbQueue.slice();
+  if (page === 'session') return JSON.stringify([v, pb.bypass, pb.screens().shots.map((x) => x.name)]);
+  if (page === 'screen') return JSON.stringify([pb.screens().live, pb.screens().shots.map((x) => x.name), !!v?.session, v?.web]);
+  if (!v) return '';
+  if (page === 'image') return JSON.stringify([v.disk]);
+  return JSON.stringify(page === 'network' ? [v.net, v.domains, v.api, v.session?.mode, v.internetOpen] : [v.windowsSandbox, v.volumes, v.project, pbQueue.questions.denied]);
+}
+function dockChanged(always) {
+  const v = pbQueue.state;
   if (v) {
     document.body.classList.remove('theme-atrament', 'theme-vscode');
     document.body.classList.add('theme-' + (v.theme === 'vscode' ? 'vscode' : 'atrament'));
   }
-  renderHead();
-  if (page === 'now') return renderBody();
-  if (!v || (page !== 'network' && page !== 'settings')) return;
-  const slice = JSON.stringify(page === 'network' ? [v.net, v.domains, v.api] : [v.windowsSandbox, v.volumes, v.project, pbNow.questions.denied]);
-  if (slices[page] === slice) return;
-  const at = document.activeElement;
-  if (at && ['INPUT', 'SELECT'].includes(at.tagName) && page === 'settings') return;
-  slices[page] = slice;
-  renderBody();
+  renderRail();
+  renderQueue();
+  pb.tick();
+  if (!always && slices[page] === sliceOf()) return;
+  if (page === 'changes') return renderBody();
+  // Typed text in the image editor is not in the state.
+  if (page === 'image' && (dirty || s?.creating)) return;
+  softBody();
 }
-pbNow.changed = dockChanged;
+pbQueue.changed = dockChanged;
+// ---- Screen ---------------------------------------------------------------------------
+
+/** What the user chose: the name of a screenshot, 'live', or 'port:3000'. Nothing: the newest screenshot. */
+let shot, liveView, liveState = 'closed', fullSize = false, comparing = false, cutAt = 50;
+/** The live view draws into this element, which stays the same over redraws. */
+const liveBox = h('div.live');
+function closeLive() {
+  liveView?.close();
+  liveView = undefined;
+  liveState = 'closed';
+  liveBox.replaceChildren();
+}
+function openLive() {
+  closeLive();
+  liveView = pbLive(liveBox, (m) => api.postMessage({ live: m }), (state) => {
+    liveState = state;
+    if (page === 'screen') drawLiveBar();
+  });
+}
+const liveBar = h('header.hd');
+function drawLiveBar() {
+  const closed = liveState === 'closed';
+  liveBar.replaceChildren(
+    h('h1', 'Live view'),
+    h('span.muted.cut', closed ? 'Disconnected' : liveState === 'control' ? 'Your mouse and keyboard work in the sandbox' : 'View only'),
+    space(),
+    closed ? btn('Connect', openLive, 'primary', !pb.screens().live) : btn(liveState === 'control' ? 'Release' : 'Take control', () => liveView.toggle(), 'take'),
+  );
+}
+/** Two screenshots on top of each other; the slider moves the border between them. */
+function comparison(now, old) {
+  const top = h('img'), below = h('img'), edge = h('i.edge'), range = h('input');
+  top.src = now.src;
+  below.src = old.src;
+  top.alt = pb.shotName(now.name);
+  below.alt = pb.shotName(old.name);
+  range.type = 'range';
+  range.min = 0;
+  range.max = 100;
+  range.value = cutAt;
+  range.dataset.keep = 'compare';
+  range.setAttribute('aria-label', 'Compare');
+  const set = () => {
+    top.style.clipPath = 'inset(0 0 0 ' + cutAt + '%)';
+    edge.style.left = cutAt + '%';
+  };
+  range.oninput = () => {
+    cutAt = +range.value;
+    set();
+  };
+  set();
+  return h('div.pic', below, top, edge, h('span.tag.before.cut', pb.shotName(old.name)), h('span.tag.cut', pb.shotName(now.name)), range);
+}
+function renderScreen() {
+  const { live, shots } = pb.screens(), v = pbQueue.state, w = v?.web;
+  const ports = w ? [...new Set([...w.open, ...w.loopback])] : [];
+  const any = live || liveView || shots.length || ports.length;
+  if (!any) return bodyBox.replaceChildren(header('Screen'), area(h('p.none', 'No screenshots. They appear here when the agent tests a program with a window.')));
+  const port = shot?.startsWith('port:') ? Number(shot.slice(5)) : undefined;
+  // The newest one is shown until the user picks another; what is gone is not kept.
+  const first = shots[0]?.name ?? (live || liveView ? 'live' : 'port:' + ports[0]);
+  const at = (shot === 'live' ? live || liveView : port ? ports.includes(port) : shots.some((x) => x.name === shot)) ? shot : first;
+  const pick = (name) => {
+    shot = name === shots[0]?.name ? undefined : name;
+    renderBody();
+  };
+  const entry = (name, title, ...body) => {
+    const b = btn(body, () => pick(name), at === name ? 'on' : '');
+    b.title = title;
+    b.dataset.keep = 'film-' + name;
+    return b;
+  };
+  const film = h('div.film',
+    live || liveView ? entry('live', 'Live view', h('span.ph', pbSession.icon('shot')), h('span.cut', 'Live view')) : '',
+    ports.map((p) => entry('port:' + p, 'localhost:' + p, h('span.ph', pbSession.icon('net')), h('span.cut', 'localhost:' + p))),
+    shots.map((x) => {
+      const img = h('img');
+      img.src = x.src;
+      img.alt = '';
+      const time = h('small.age');
+      time.dataset.ts = x.name.slice(0, 13);
+      return entry(x.name, pb.shotName(x.name), img, h('span.cut', pb.shotName(x.name)), time);
+    }));
+  film.dataset.col = 'film';
+  const old = bodyBox.querySelector('.live');
+  if (at === 'live') {
+    if (!liveView) openLive();
+    drawLiveBar();
+    // The picture must not leave the page: it would lose the keyboard.
+    if (old) return bodyBox.querySelector('.film').replaceWith(film);
+    return bodyBox.replaceChildren(liveBar, liveBox, film);
+  }
+  closeLive();
+  if (at.startsWith('port:')) return bodyBox.replaceChildren(header('Screen', 'Web server'), area(pb.webBlock(v)), film);
+  const i = shots.findIndex((x) => x.name === at), now = shots[i], before = shots[i + 1];
+  const two = comparing && before;
+  const img = h('img');
+  img.src = now.src;
+  img.alt = pb.shotName(at);
+  const stage = h('div.stage' + (fullSize && !two ? '.full' : ''), two ? comparison(now, before) : img);
+  stage.dataset.col = 'picture';
+  const time = h('span.muted.age');
+  time.dataset.ts = at.slice(0, 13);
+  const name = h('span.cut', pb.shotName(at));
+  name.title = pb.shotName(at);
+  const compare = btn('Compare', () => { comparing = !comparing; renderBody(); }, two ? 'primary' : '', !before);
+  compare.title = 'With the one before it';
+  compare.setAttribute('aria-pressed', String(!!two));
+  bodyBox.replaceChildren(header('Screen', '', name, time, btn(fullSize ? 'Fit' : 'Full size', () => { fullSize = !fullSize; renderBody(); }, 'quiet', !!two), compare), stage, film);
+}
+document.addEventListener('keydown', (e) => {
+  if (page !== 'screen' || liveView || !['ArrowLeft', 'ArrowRight'].includes(e.key) || e.target.matches?.('input, select, textarea, .grip')) return;
+  const { shots } = pb.screens(), i = Math.max(0, shots.findIndex((x) => x.name === shot)), to = shots[i + (e.key === 'ArrowRight' ? 1 : -1)];
+  if (!to) return;
+  shot = to === shots[0] ? undefined : to.name;
+  renderBody();
+});
 // ---- Settings -------------------------------------------------------------------------
 
-/** A setting: what it is on the left, its controls on the right. */
-const field = (name, about, ...controls) => h('div.field', h('div.name', h('b', name), about ? h('small', about) : ''), h('div.row', ...controls));
-const column = (id, ...kids) => {
-  const c = h('section.col.' + id, ...kids);
-  c.dataset.col = id;
-  return c;
-};
-
-function selectOf(name, options, current, change) {
-  const list = h('select', ...options.map(([v, text], i) => Object.assign(h('option', text), { value: i, selected: current === v })));
-  list.setAttribute('aria-label', name);
-  list.onchange = () => {
-    list.blur();
-    change(options[list.value][0]);
-  };
-  return list;
-}
-
-function allProjects() {
-  if (!prefs) return [head('All projects'), block(hint('Loading…'))];
-  const size = prefs.storageSize ? ' · ' + (prefs.storageSize / 1073741824).toFixed(1) + ' GB' : '';
-  const choice = (name, about, key, options) =>
-    field(name, about, selectOf(name, options, prefs.options[key], (value) => setting('option', { name: key, value })));
-  const chosen = prefs.providers?.find((p) => p.id === prefs.provider);
-  const folder = (name, dir, about, ...buttons) => field(name, [h('code', dir || 'Unknown'), h('br'), about], ...buttons);
-  return [
-    head('All projects'),
-    h(
-      'div.fields',
-      prefs.note ? h('p.' + (prefs.note.ok ? 'ok' : 'danger'), prefs.note.text) : '',
-      prefs.providers
-        ? field(
-            'Agent',
-            'Runs in every new session. The first time, the images are rebuilt with it.' +
-              (chosen?.asks === false ? ' It does not ask before it runs commands; the container is what keeps them away from Windows.' : ''),
-            selectOf('Program', prefs.providers.map((p) => [p.id, p.name + (p.tokenStored ? '' : ' (no key)')]), prefs.provider, (id) => setting('provider', id)),
-          )
-        : '',
-      field(
-        'Key',
-        prefs.token ? 'Stored in Windows Credential Manager, used by all projects. The sandbox never gets it.' : 'Not stored. A session cannot start without one.',
-        btn(prefs.token ? 'Replace' : 'Store key', () => setting('setToken')),
-        prefs.token ? btn('Remove', () => setting('removeToken'), 'link danger') : '',
-      ),
-      choice('Sessions open in', 'Where the agent runs on your screen.', 'terminal', [['windowsTerminal', 'Windows Terminal'], ['integrated', 'VS Code terminal']]),
-      choice('Colours', 'Of the side bar and this page.', 'dock.theme', [['atrament', 'puddibox'], ['vscode', 'Follow VS Code']]),
-      (prefs.provider || 'claude') !== 'claude' ? '' : choice('Subscription usage', 'Shown in the status bar.', 'usage.enabled', [[true, 'Show'], [false, 'Hide']]),
-    ),
-    head('Folders'),
-    h(
-      'div.fields',
-      folder('Images and containers', prefs.storage, 'Built images, logins and chat history. A setting of wslc, shared by all its containers' + size + '.',
-        btn('Change…', () => setting('storage')), btn('Open', () => setting('open', 'storage'), 'link')),
-      folder('puddibox data', prefs.data, 'Reports, allowlists and Windows tools.',
-        btn('Change…', () => setting('data')), btn('Open', () => setting('open', 'data'), 'link')),
-      folder('Image recipes', prefs.images, 'One Dockerfile per image, next to the launcher.',
-        btn('Launcher path…', () => setting('launcher')), btn('Open', () => setting('open', 'images'), 'link')),
-    ),
-  ];
-}
-
-const VOLUMES = {
-  config: ['Conversations and settings', 'The agent settings and conversation history of this project.'],
-  venv: ['Python environment', 'The Linux .venv of this project.'],
-  uvCache: ['uv cache', 'Downloaded Python packages of this project.'],
-};
-function thisProject() {
-  const v = pbNow.state;
-  if (!v?.project) return [];
-  return [
-    head('This project: ' + v.project.name),
-    h(
-      'div.fields',
-      field('Name', 'Shown for this project and in window titles.', h('span.cut', v.project.name), btn('Rename…', () => act('rename'))),
-      v.windowsSandbox ? h('div.wsb', pbNow.windowsControls(v, true), hint('Applies to the next session.')) : '',
-      v.volumes.map((x) =>
-        field(VOLUMES[x.kind][0], [VOLUMES[x.kind][1], ' ', h('code', x.name)],
-          x.removable ? btn('Delete…', () => act('removeVolume', x.kind), 'link danger') : h('span.muted', 'in use')),
-      ),
-    ),
-  ];
-}
-
 function renderSettings() {
-  const tools = column('windows');
+  const tools = h('section');
   tools.id = 'wintools';
   renderWindows(tools);
-  const cols = h('div.cols.settings', column('all', allProjects()), column('project', thisProject()), tools);
-  // In a narrow window the three parts are one page that scrolls.
-  cols.dataset.col = 'settings';
-  bodyBox.replaceChildren(cols);
+  bodyBox.replaceChildren(header('Settings'), area(h('div.narrow', pbSettings.allProjects(prefs), pbSettings.thisProject(pbQueue.state, pbQueue.questions.denied), tools)));
 }
 // ---- Network --------------------------------------------------------------------------
 
@@ -281,88 +511,116 @@ function toDomains(text) {
 }
 /** A .example.com entry covers the hosts below it. */
 const covers = (list, d) => list.some((x) => x === d || (x.startsWith('.') && ('.' + d).endsWith(x)));
-/** Writes the list at once; the running session gets it too. */
-function saveList(domains) {
+/** Writes the list at once; the running session gets it too. `text`: what the status line says then. */
+let savingText = '', undoList;
+function saveList(domains, text = 'List saved', back = true) {
+  if (savingDomains) return;
   savingDomains = true;
-  netNote = undefined;
+  savingText = text;
+  undoList = back ? net.domains : undefined;
+  pbStatus.run('network', 'list', 'Saving');
   send('saveDomains', { before: net.domains, domains });
   renderBody();
 }
+const say = (ok, text) => pbStatus.done('network', 'list', ok, text);
 function addDomains(text) {
   const found = toDomains(text);
   if (!found.length) return;
   const bad = found.filter((d) => !domainRe.test(d));
-  if (bad.length) {
-    netNote = { ok: false, text: 'Not a domain: ' + few(bad) };
-    return renderBody();
-  }
+  if (bad.length) return say(false, 'Not a domain: ' + few(bad));
   const next = [...new Set([...net.domains, ...found])];
   if (next.length === net.domains.length) {
     domainDraft = '';
-    netNote = { ok: true, text: 'Already in the list.' };
+    say(true, 'Already open');
     return renderBody();
   }
-  saveList(next);
+  saveList(next, found.length === 1 ? found[0] + ' open' : plural(found.length, 'domain') + ' open');
 }
 
+/** The requests of the last hour, and in one minute of it when the user picked one. */
 function domainRows() {
-  const v = pbNow.state;
+  const v = pbQueue.state;
   const live = v?.net && v.project?.id === net.id ? v.net : undefined;
-  const requests = (d) =>
-    live ? String(live.requests.filter(([name]) => covers([d], name)).reduce((n, [, c]) => n + c, 0)) : '';
-  const line = (domain, status, count, from, action) =>
-    h('div.domain', tail(domain, 'mono'), status, h('span.requests', count), h('span.from.cut.muted', from), h('span.does', action));
+  const q = domainDraft.trim().toLowerCase(), flow = live?.flow || [];
+  const seriesOf = (d) => pbSession.series(...flow.filter(([name]) => covers([d], name)).map(([, m]) => m));
+  const wanted = (d, values) => (!q || d.includes(q)) && (chosenMinute === undefined || values[chosenMinute] > 0);
+  /** What the agent sent there. A large amount stands out: a download sends only a few kB. */
+  const sentTo = (d) => {
+    const all = (live?.sent || []).filter(([name]) => covers([d], name));
+    const n = chosenMinute === undefined ? all.reduce((a, [, total]) => a + total, 0) : pbSession.series(...all.map(([, , m]) => m))[chosenMinute];
+    const el = h('small.sent' + (n >= 1e6 ? '.much' : ''), n ? '↑ ' + bytes(n) : '');
+    el.title = n ? bytes(n) + ' sent by the agent. Counted when a connection ends.' : '';
+    return el;
+  };
+  const row = (d, from, on, total, change, extra) => {
+    const values = live ? seriesOf(d) : undefined;
+    if (!wanted(d, values || [])) return '';
+    return h('div.r.domain', h('div.nm', tail(d, 'mono'), h('small', from)), values && values.some(Boolean) ? h('span.spark', pbSession.bars(values, on ? '' : 'no')) : '', h('small.num', String((live && (chosenMinute === undefined ? total : values[chosenMinute])) || '')), sentTo(d), h('span.more', extra || ''), change ? toggle(on, d, change, '', savingDomains) : h('span.nosw'));
+  };
+  const requests = (d) => (live ? live.requests.filter(([name]) => covers([d], name)).reduce((n, [, c]) => n + c, 0) : 0);
   const blocked = (live?.blocked || []).filter((b) => !covers(net.domains, b.domain));
   const session = live ? (v.domains || []).filter((d) => d.note === 'session').map((d) => d.name) : [];
-  const from = (d) => (net.kits?.[d] ? net.kits[d] + ' kit' : 'project');
+  const keepButton = (d) => { const b = btn('Keep', () => saveList([...net.domains, d], d + ' kept'), 'link', savingDomains); b.title = 'Also for the next sessions'; return b; };
+  const no = blocked.map((b) => row(b.domain, 'This session', false, b.count, () => act('allowSession', b.domain), allowProject(b.domain))).filter(Boolean);
+  const yes = [
+    ...session.map((d) => row(d, 'This session', true, requests(d), () => act('closeDomain', d), keepButton(d))),
+    ...net.domains.map((d) => row(d, net.kits?.[d] ? net.kits[d] : 'Project', true, requests(d), () => saveList(net.domains.filter((x) => x !== d), d + ' closed'))),
+  ].filter(Boolean);
+  // Reached while all public sites were open, or before the domain was closed.
+  const others = (live?.requests || []).filter(([d]) => !covers([...net.domains, ...session], d)).map(([d, n]) => row(d, 'Not on the list', true, n, undefined, allowProject(d))).filter(Boolean);
+  /** A heading with small captions over the columns of its rows. */
+  const heading = (title, rows, counts, end) => h('h2', title, h('span', String(rows.length)), space(),
+    live && rows.length ? h('div.caps', h('small.hour', 'Last hour'), h('small.num', counts), h('small.sent', counts === 'Connections' ? 'Sent' : '')) : '', h('span.ends', end || ''));
   return [
-    ...pb.limited('blockedRows', blocked, 30, (b) =>
-      line(b.domain, h('span.danger', 'Blocked'), String(b.count), 'this session', btn('Allow', () => act('allowDomain', b.domain))),
-    ),
-    ...session.map((d) =>
-      line(d, h('span.ok', 'Allowed'), requests(d), 'this session', btn('Close', () => act('closeDomain', d), 'link quiet')),
-    ),
-    ...pb.limited('domains', net.domains, 50, (d) =>
-      line(d, h('span.ok', 'Allowed'), requests(d), from(d), btn('Remove', () => saveList(net.domains.filter((x) => x !== d)), 'link quiet', savingDomains)),
-    ),
-    !blocked.length && !net.domains.length && !session.length ? h('p.empty.muted', 'No domain is open. The agent reaches only its own API.') : '',
+    others.length ? [heading('Other sites', others, 'Connections'), pb.limited('otherRows', others, 30, (x) => x)] : '',
+    no.length ? [heading('Blocked', no, 'Attempts'), pb.limited('blockedRows', no, 30, (x) => x)] : '',
+    heading('Open', yes, 'Connections', btn('Edit as file', () => send('domainFile'), 'quiet')),
+    yes.length ? pb.limited('domains', yes, 50, (x) => x) : h('p.none', q || chosenMinute !== undefined ? 'None.' : 'No domain is open. The agent reaches only its own API.'),
   ];
 }
+const allowProject = (d) => pb.button('Project', 'allowDomain', d, 'link', 'Allow for this project, also in the next sessions');
 
+/** A graph of the last hour. A click on a minute shows only what was there then. */
+function hourGraph(up, down, name) {
+  const at = chosenMinute, pickMinute = (i) => { chosenMinute = at === i ? undefined : i; renderBody(); };
+  const minutes = up.map((n, i) => {
+    const b = btn('', () => pickMinute(i), at === i ? 'on' : '');
+    b.tabIndex = n || down?.[i] ? 0 : -1;
+    b.title = pbSession.minute(i) + ' · ' + pbSession.short(n) + ' ' + name.toLowerCase() + (down?.[i] ? ', ' + down[i] + ' blocked' : '');
+    b.setAttribute('aria-label', b.title);
+    b.dataset.keep = 'minute-' + i;
+    return b;
+  });
+  return h('div.graph',
+    h('div.top', at === undefined ? h('span', 'Last hour') : h('b', minutes[at].title), space(), at === undefined ? '' : btn('Show all', () => pickMinute(at), 'link'), h('span.key', name), down ? h('span.key.no', 'Blocked') : ''),
+    h('div.mins', pbSession.area(up), down ? pbSession.bars(down, 'no', 25) : '', minutes),
+    pbSession.axis());
+}
+
+const bytes = (n) => (n < 1000 ? n + ' B' : n < 999500 ? (n / 1000).toFixed(n < 9950 ? 1 : 0) + ' kB' : n < 999.5e6 ? (n / 1e6).toFixed(n < 9.95e6 ? 1 : 0) + ' MB' : (n / 1e9).toFixed(1) + ' GB');
 const short = (n) => (n < 1000 ? String(n) : n < 999500 ? (n / 1000).toFixed(n < 99500 ? 1 : 0) + 'k' : (n / 1e6).toFixed(1) + 'M');
 const percent = (part, all) => (all ? Math.round((100 * part) / all) + '%' : '');
 
 /** What the agent sent to its own API in this session. The counts come from the API proxy. */
 function apiRequests() {
-  const v = pbNow.state;
-  const api = v?.project?.id === net.id ? v.api : undefined;
-  if (!api) return '';
-  const cell = (cls, text) => h('span.' + cls, text ?? '');
-  const tokens = (n) => (n === undefined ? '' : short(n));
-  const line = (r) => {
-    const failed = r.error || !(r.status < 400);
-    const what = !r.sent ? 'Refused' : String(r.status ?? 'No answer');
-    const row = h(
-      'div.call',
-      cell('muted', new Date(r.at).toTimeString().slice(0, 8)),
-      h('span.cut.mono', r.model || r.path),
-      h('span.cut.' + (failed ? 'danger' : 'ok'), what + (r.error ? ' ' + r.error : '')),
-      cell('num', tokens(r.in)),
-      cell('num.muted', percent(r.cached, r.in)),
-      cell('num', tokens(r.out)),
-      cell('num.muted', (r.ms / 1000).toFixed(1) + ' s'),
-    );
-    row.title = [r.path, r.error, r.removed?.length ? 'Taken out by puddibox: ' + r.removed.join(', ') : ''].filter(Boolean).join('\n');
+  const v = pbQueue.state, api = v?.project?.id === net.id ? v.api : undefined;
+  if (!api) return h('p.none', 'The requests are listed while a session runs.');
+  const now = Math.floor(Date.now() / 60000) - pbSession.MINUTES + 1;
+  const rows = chosenMinute === undefined ? api.rows : api.rows.filter((c) => Math.floor(c.at / 60000) === now + chosenMinute);
+  const one = (c) => {
+    const failed = c.error || !(c.status < 400), what = !c.sent ? 'Refused' : String(c.status ?? 'No answer');
+    const tokens = [c.in !== undefined ? short(c.in) + ' in' : '', c.out !== undefined ? short(c.out) + ' out' : ''].filter(Boolean).join(' · ');
+    const row = h('div.r.call',
+      h('div.nm', h('span.cut.mono', (c.model || c.path).replace(/^claude-/, '')), h('small', new Date(c.at).toTimeString().slice(0, 8) + ' · ' + (c.ms / 1000).toFixed(1) + ' s')),
+      h('small', tokens), h('span.s.' + (failed ? 'fail' : 'ok'), h('i'), h('span', what)));
+    row.title = [c.model, c.path, c.error, c.cached ? percent(c.cached, c.in) + ' of the input was cached' : '', c.removed?.length ? 'Taken out by puddibox: ' + c.removed.join(', ') : ''].filter(Boolean).join('\n');
     return row;
   };
   const t = api.sum;
-  const sums = t.in || t.out ? ' · ' + short(t.in) + ' in' + (t.cached ? ' (' + percent(t.cached, t.in) + ' cached)' : '') + ' · ' + short(t.out) + ' out' : '';
   return [
-    head('API requests', t.n ? t.n + sums : 'none yet', 'wide'),
-    api.rows.length
-      ? h('div.call.titles', h('span', 'TIME'), h('span', 'MODEL'), h('span', 'STATUS'), cell('num', 'IN'), cell('num', 'CACHED'), cell('num', 'OUT'), cell('num', 'TOOK'))
-      : '',
-    pb.limited('calls', api.rows, 10, line),
+    hourGraph(pbSession.series(api.tokens), undefined, 'Tokens'),
+    h('h2', 'This session', h('span', plural(t.n, 'request') + (t.in || t.out ? ' · ' + short(t.in) + ' in · ' + short(t.out) + ' out' : ''))),
+    rows.length ? pb.limited('calls', rows, 20, one) : h('p.none', 'None.'),
   ];
 }
 
@@ -371,118 +629,69 @@ function templateSets() {
   if (!all.length) return [];
   const isOn = (t) => t.domains.every((d) => covers(net.domains, d));
   function toggle(t) {
-    if (!isOn(t)) return saveList([...net.domains, ...t.domains.filter((d) => !covers(net.domains, d))]);
+    if (!isOn(t)) return saveList([...net.domains, ...t.domains.filter((d) => !covers(net.domains, d))], t.name + ' open');
     // Domains that another switched-on template needs stay.
     const keep = all.filter((o) => o !== t && isOn(o)).flatMap((o) => o.domains);
     const exact = t.domains.filter((d) => net.domains.includes(d));
     const own = exact.filter((d) => !keep.includes(d));
-    if (!own.length) {
-      netNote = { ok: true, text: exact.length ? 'Another set that is on uses the same domains.' : 'A wider entry in the list covers these domains.' };
-      return renderBody();
-    }
-    saveList(net.domains.filter((d) => !own.includes(d)));
+    if (!own.length) return say(true, exact.length ? 'Another set uses them' : 'A wider entry covers them');
+    saveList(net.domains.filter((d) => !own.includes(d)), t.name + ' closed');
   }
   return [
-    head('Add a set'),
-    block(
-      [...new Set(all.map((t) => t.group))].map((g) => [
-        h('div.cap', g.toUpperCase()),
-        h(
-          'div.kits',
-          all
-            .filter((t) => t.group === g)
-            .map((t) => {
-              const b = btn((isOn(t) ? '✓ ' : '+ ') + t.name, () => toggle(t), 'kit', savingDomains);
-              b.title = t.domains.join('\n');
-              b.setAttribute('aria-pressed', isOn(t));
-              return b;
-            }),
-        ),
-      ]),
-      all.filter((t) => t.note && isOn(t)).map((t) => h('p.warn', t.note)),
-    ),
+    h('h2', 'Sets of domains'),
+    [...new Set(all.map((t) => t.group))].map((g) =>
+      h('div.set', h('small', g), h('div.kits', all.filter((t) => t.group === g).map((t) => {
+        const b = btn((isOn(t) ? '✓ ' : '+ ') + t.name, () => toggle(t), 'kit', savingDomains);
+        b.title = t.domains.join('\n');
+        b.dataset.keep = 'set-' + t.id;
+        b.setAttribute('aria-pressed', isOn(t));
+        return b;
+      })))),
+    all.filter((t) => t.note && isOn(t)).map((t) => h('p.warn', t.note)),
   ];
 }
 
-function webSearch() {
-  if (net.webTools === undefined) return [];
-  const list = selectOf('Provider web search and fetch', [[false, 'Blocked'], [true, 'Allowed']], net.webTools, (on) => {
-    savingWeb = true;
-    list.disabled = true;
-    send('webTools', on);
-  });
-  list.disabled = savingWeb;
+/** What leaves past the list of domains: the same two switches as on the Session page. */
+function widerAccess() {
+  const v = pbQueue.state;
   return [
-    head('Provider web search'),
-    block(
-      h('div.kv', h('span.muted', 'Runs outside this list'), list),
-      h('p.hint', 'For this project. When allowed, the provider searches and reads web pages for the agent, so text from the project can leave through a search or an address, whatever the list allows.'),
-      net.webNote ? h('p.' + (net.webNote.ok ? 'ok' : 'danger'), net.webNote.text) : '',
-    ),
-  ];
-}
-
-function openInternet() {
-  if (!net.running) return [head('Open internet'), block(h('p.muted', 'Can be switched on for a running session.'))];
-  return [
-    head('Open internet'),
-    block(
-      net.internet
-        ? [h('p.danger', 'All public sites are open in this session. The list is not in use.'), row(btn('Back to allowlist', () => send('internet', false), '', savingDomains))]
-        : [
-            h('p.muted', 'For this session only. A malicious page could make the agent send your code out.'),
-            net.internet === false ? row(btn('Allow all sites…', () => send('internet', true), 'red', savingDomains)) : '',
-          ],
-    ),
+    h('h2', 'Wider access'),
+    net.webTools === undefined ? '' : line('Web search', 'For this project, from the next session. The provider searches and reads pages itself, outside the domain list, and text from the project can go with it.', toggle(net.webTools, 'Web search', () => pbSession.webTools(!net.webTools), '', pbStatus.running('network', 'web'))),
+    line('All public sites', 'Until the session ends. A malicious page could make the agent send project files out.',
+      v?.internetOpen === undefined ? h('small', v?.session ? 'Not known yet' : 'Only during a session') : toggle(v.internetOpen, 'All public sites', () => pbSession.internet(!v.internetOpen), 'risk')),
   ];
 }
 
 function renderNetwork() {
-  if (!net || !net.project) {
-    bodyBox.replaceChildren(
-      h('p.empty.muted', !net ? 'Loading…' : net.failed ? 'The launcher status could not be read. See the "Now" tab.' : 'Open a local project first.'),
-    );
-    return;
-  }
-  const input = h('input.add');
-  input.placeholder = 'Add a domain';
-  input.setAttribute('aria-label', 'Add a domain');
+  const top = header('Network', '', seg(netView, [['domains', 'Domains'], ['api', 'API requests']], (k) => { netView = k; chosenMinute = undefined; renderBody(); }));
+  if (!net || !net.project)
+    return bodyBox.replaceChildren(top, area(h('p.none', !net ? 'Loading…' : net.failed ? 'The launcher status could not be read.' : 'Open a local project first.')));
+  if (netView === 'api') return bodyBox.replaceChildren(top, area(apiRequests()));
+  const v = pbQueue.state, hosts = pbSession.hostsOf(v || {});
+  const input = h('input.field');
+  input.placeholder = 'Find or add a domain';
+  input.dataset.keep = 'domain';
+  input.setAttribute('aria-label', 'Find or add a domain');
   input.value = domainDraft;
   input.disabled = savingDomains;
-  input.oninput = () => (domainDraft = input.value);
-  input.onkeydown = (e) => {
-    if (['Enter', ' ', ','].includes(e.key)) {
-      e.preventDefault();
-      addDomains(input.value);
-    }
+  input.oninput = () => {
+    domainDraft = input.value;
+    renderBody();
   };
-  input.onpaste = (e) => {
+  input.onkeydown = (e) => {
+    if (e.key !== 'Enter') return;
     e.preventDefault();
-    input.value = domainDraft = (input.value + ' ' + e.clipboardData.getData('text')).trim();
     addDomains(input.value);
   };
-  const note = netNote || net.saved;
-  bodyBox.replaceChildren(
-    h(
-      'div.cols.two',
-      column(
-        'view',
-        h(
-          'div.bar',
-          input,
-          btn(savingDomains ? 'Saving…' : 'Add', () => addDomains(input.value), '', savingDomains),
-          note ? h('span.note.' + (note.ok ? 'ok' : 'danger'), note.text) : '',
-          space(),
-          btn('Edit as file', () => send('domainFile'), 'link quiet', savingDomains),
-        ),
-        h('p.lead.hint', 'The agent can send data to every domain in this list; its own API works without an entry. example.com is that host only, .example.com also covers every subdomain.'),
-        h('div.domain.titles', h('span', 'DOMAIN'), h('span', 'STATUS'), h('span.requests', 'REQUESTS'), h('span.from', 'FROM'), h('span')),
-        domainRows(),
-        apiRequests(),
-      ),
-      column('rail', templateSets(), webSearch(), openInternet()),
-    ),
-  );
+  const typed = toDomains(domainDraft), fresh = typed.filter((d) => domainRe.test(d) && !net.domains.includes(d));
+  const q = domainDraft.trim().toLowerCase();
+  const add = fresh.length && fresh.length === typed.length ? btn([h('span.cut', 'Open ' + few(fresh)), h('small', 'Enter')], () => addDomains(domainDraft)) : '';
+  bodyBox.replaceChildren(top, area(
+    v?.session ? hourGraph(pbSession.series(...hosts.open), pbSession.series(...hosts.blocked), 'Connections') : '',
+    input,
+    add ? h('div.hits', add, h('small', 'The agent can send data to every open domain. A name with a dot in front also covers its subdomains.')) : '',
+    domainRows(),
+    q || chosenMinute !== undefined ? '' : [templateSets(), widerAccess()]));
 }
 // ---- Image ----------------------------------------------------------------------------
 
@@ -494,7 +703,6 @@ const versions = (list) => list.map((i) => (i.version ? i.name + ' ' + i.version
 function included() {
   const c = s.standard;
   return [
-    hint('In every image. You do not need to add these.'),
     ...(c
       ? [
           chips('AGENTS', versions(c.agents)),
@@ -540,86 +748,37 @@ function linux() {
     bodyBox.replaceChildren(h('p.empty.muted', 'Loading…'));
     return;
   }
-  const list = column('images', head('Images'));
+  const busy = !!build?.running || pbStatus.running('image');
+  const change = (fn) => {
+    if (confirmDiscard(fn)) fn();
+  };
   const names = [...s.names];
   if (s.creating) names.push(s.name);
-  const change = (fn) => {
-    if (!dirty || confirmDiscard(fn)) fn();
-  };
-  function confirmDiscard(fn) {
-    if (!dirty) return true;
-    const d = h(
-      'dialog',
-      'Discard unsaved changes?',
-      row(
-        btn('Cancel', () => d.remove()),
-        btn(
-          'Discard',
-          () => {
-            d.remove();
-            dirty = false;
-            fn();
-          },
-          'danger',
-        ),
-      ),
-    );
-    document.body.append(d);
-    d.showModal();
-    return false;
-  }
-  const images = h('div.names');
-  list.append(images);
-  for (const n of names) {
-    const about = [
-      s.project && n === s.selected ? 'used by ' + s.project : '',
-      dates['claude-sandbox:' + n] ? 'built ' + dates['claude-sandbox:' + n] : 'not built',
-    ].filter(Boolean).join(' · ');
-    const b = btn(
-      [h('span.cut', label(n)), h('small.cut', about)],
-      () => change(() => send('select', n)),
-      'item tall' + (n === s.name ? ' on' : ''),
-      build?.running || (s.creating && n === s.name),
-    );
-    b.title = label(n) + '\n' + about;
-    images.append(b);
-  }
-  list.append(h('div.block.after', row(btn('New image', () => change(() => send('new')), '', build?.running))));
-  if (s.updated)
-    list.append(
-      h(
-        'div.block.update',
-        row(btn('Update all', () => send('updateAll'), s.updated.due ? 'primary' : '', build?.running)),
-        h('small' + (s.updated.due ? '.warn' : ''), s.updated.text),
-        h('small', 'New versions of all programs in all images. Takes a few minutes.'),
-      ),
-    );
-  const name = h('b.cut', label(s.name));
-  name.title = label(s.name);
-  const changed = h('span.warn.unsaved', 'unsaved changes');
+  const date = s.built || dates['claude-sandbox:' + s.name];
+  const pick = selectOf('Image', names.map((n) => [n, label(n) + (n === s.selected && s.project ? ' · in use' : dates['claude-sandbox:' + n] || n === s.name ? '' : ' · not built')]), s.name, (n) => {
+    change(() => send('select', n));
+    renderBody();
+  });
+  pick.disabled = busy || s.creating;
+  const changed = h('span.warn.unsaved', 'not built yet');
   changed.hidden = !dirty && !s.creating;
   const mark = () => {
     dirty = true;
     changed.hidden = false;
   };
-  const title = h(
-    'div.bar',
-    name,
-    changed,
-    space(),
-    !s.project
-      ? ''
-      : s.selected === s.name
-        ? h('span.ok.cut', '✓ Selected for ' + s.project)
-        : btn('Use for this project', () => change(() => send('use')), '', s.creating || build?.running),
-    s.name === 'local' ? '' : btn('Duplicate', () => change(() => send('duplicate')), 'link', s.creating || build?.running),
-    s.name === 'local' ? '' : btn('Delete', () => send('delete'), 'link danger', s.used || build?.running),
-  );
+  const item = (text, fn, cls = '', off = false) => btn(text, fn, cls, off || busy);
+  const menu = pb.menu([
+    item('New…', () => change(() => send('new'))),
+    s.name === 'local' ? '' : item('Duplicate…', () => change(() => send('duplicate')), '', s.creating),
+    s.name === 'local' ? '' : item('Delete…', () => send('delete'), 'danger', s.used),
+    build?.lines?.length ? btn('Build output', () => showOutput('Build output', () => build.lines.join('\n'))) : '',
+  ]);
+  const use = !s.project || s.selected === s.name || s.creating ? '' : btn('Use for this project', () => change(() => send('use')), '', busy);
+  const title = h('header.hd', h('h1', 'Image'), pick, h('span.muted.cut', date ? 'Built ' + date : 'Not built'), changed, space(), menu, use);
   const form = h('div.form');
   if (s.name === 'local')
     form.append(
-      hint('Nothing. This is the clean starting point of every other image.'),
-      btn('+ New image', () => change(() => send('new')), '', build?.running),
+      hint('The agents, git and common tools. Languages are added in an image of your own, see "New…".'),
     );
   else if (!s.recipe)
     form.append(
@@ -631,7 +790,7 @@ function linux() {
     const r = s.recipe,
       field = h('div.chips'),
       input = h('input');
-    input.placeholder = '+ Type a package name';
+    input.placeholder = '+ Package name';
     input.disabled = !!build?.running;
     input.value = r.draft || '';
     input.oninput = () => {
@@ -789,38 +948,26 @@ function linux() {
     };
     showNotes();
     if (s.name === 'web') form.append(hint('Comes with puddibox, and an update may overwrite it. Duplicate it to make your own version.'));
+    const dockerfile = btn(
+      'Open Dockerfile',
+      () => {
+        if (input.value) add(input.value);
+        send('file', r);
+      },
+      'link',
+      busy,
+    );
     form.append(
-      head('Languages'),
-      kits,
-      reach,
-      head('Debian packages'),
-      field,
-      found,
-      notes,
-      hint('Programs and libraries from Debian. Press Enter or paste a list, including apt install commands.'),
-      head('Build commands', 'optional'),
-      commands,
-      hint('Runs as root with internet access during the build.'),
-      row(
-        btn(
-          'Open Dockerfile',
-          () => {
-            if (input.value) add(input.value);
-            send('file', r);
-          },
-          'link',
-          build?.running,
-        ),
+      h(
+        'div.recipe',
+        h('div', h('h2', 'Languages'), kits, reach),
+        h('div', h('h2', 'Debian packages'), field, found, notes, hint('Press Enter, or paste a list, including apt install commands.')),
+        h('div.wide', h('h2', 'Build commands', space(), dockerfile), commands, hint('Runs as root with internet access during the build.')),
       ),
     );
   }
-  const output = h('div');
-  output.id = 'output';
-  const date = s.built || dates['claude-sandbox:' + s.name];
   title.append(
-    build?.running
-      ? btn('Cancel', () => send('cancelBuild'), 'red')
-      : btn(
+    btn(
           'Build',
           () => {
             const r = s.recipe;
@@ -830,49 +977,23 @@ function linux() {
                   r.packages.push(n);
               r.draft = '';
             }
-            error = '';
             send('build', r);
           },
-          'primary',
+          dirty || s.creating || !date ? 'primary' : '',
+          busy,
         ),
   );
-  form.append(hint(date ? 'Built ' + date : ''), output);
-  bodyBox.replaceChildren(h('div.cols.image', list, column('view', title, form), column('rail', head('Already included'), block(included()), head('Added in this image'), block(added()))));
-  if (s.creating && !build?.running) queueMicrotask(() => document.querySelector('.form .chips input')?.focus());
-  outputView();
-}
-function outputView() {
-  const out = document.querySelector('#output');
-  if (!out || !build) return;
-  out.replaceChildren();
-  if (build.running)
-    out.append(row(h('span.spin'), 'Building · ' + Math.floor((Date.now() - build.started) / 1000) + 's'));
-  else if (build.ok)
-    out.append(
-      h(
-        'p.ok',
-        'Build complete' +
-          (s.project && s.selected !== s.name
-            ? ' · ' + s.project + ' still uses ' + label(s.selected) + '. Press "Use for this project" to switch.'
-            : build.runningSession ? ' · From the next session' : ''),
-      ),
-    );
-  else out.append(h('p.danger', build.error || 'Build failed'));
-  if (build.lines.length)
-    out.append(
-      btn(
-        (logsOpen ? '▾' : '▸') + ' Build output',
-        () => {
-          logsOpen = !logsOpen;
-          outputView();
-        },
-        'link',
-      ),
-      logsOpen || build.running ? h('pre', logsOpen ? build.lines.join('\n') : build.lines.at(-1)) : '',
-    );
+  const all = [
+    h('h2', 'All images'),
+    s.updated ? line('Updates', s.updated.text + '. New versions of all programs; takes a few minutes.', btn('Update all', () => send('updateAll'), s.updated.due ? 'primary' : '', busy)) : '',
+    s.canClean ? line('Build cache', 'Layers of earlier builds, at most 10 GB. If no session runs, Clear also shrinks the disk file of wslc; Windows may ask for administrator rights.', btn('Clear', () => send('cleanCache'), '', busy)) : '',
+    pbQueue.state?.disk ? line('Disk', (pbQueue.state.disk.used / 1073741824).toFixed(1) + ' GB used by images, containers and volumes, ' + Math.round(pbQueue.state.disk.free / 1073741824) + ' GB free') : '',
+  ];
+  bodyBox.replaceChildren(title, area(form, h('div.parts', h('div', h('h2', 'Added in this image'), added()), h('div', h('h2', 'In every image'), included())), all));
+  if (s.creating && !busy) queueMicrotask(() => document.querySelector('.form .chips input')?.focus());
 }
 function renderWindows(form) {
-  form.append(head('Windows tools'));
+  form.append(h('h2', 'Windows tools'));
   if (!s?.available) {
     form.append(block(hint(s ? 'Windows Sandbox is unavailable on this computer.' : 'Loading…')));
     return;
@@ -911,15 +1032,6 @@ function renderWindows(form) {
     form.append(search, area);
     matches();
   }
-  if (progress)
-    form.append(
-      row(
-        h('span.spin'),
-        progress,
-        space(),
-        btn('Cancel', () => win('cancel')),
-      ),
-    );
   if (enabled) {
     form.append(
       row(
@@ -1083,8 +1195,7 @@ async function transfer(items) {
     }
   } catch (e) {
     win('dropAbort');
-    error = String(e);
-    render();
+    pbStatus.done('settings', 'tools', false, 'Files not added', { output: () => String(e) });
   } finally {
     uploading = false;
     ack = null;
@@ -1099,7 +1210,7 @@ function receiveDock(m) {
     heldTimer ??= setTimeout(deliver, 10000);
     return;
   }
-  pbNow.receive(m);
+  pbQueue.receive(m);
 }
 let lastState = '';
 function deliver() {
@@ -1109,10 +1220,9 @@ function deliver() {
   held = undefined;
   if (!m) return;
   const key = JSON.stringify(m.state);
-  // The same state again only asks for the diff anew: the file may have changed.
-  if (key === lastState) return pbNow.refreshDiff();
+  if (key === lastState) return;
   lastState = key;
-  pbNow.receive(m);
+  pbQueue.receive(m);
 }
 root.addEventListener('focusout', () => {
   if (held) setTimeout(deliver, 250);
@@ -1122,36 +1232,59 @@ document.addEventListener('click', (e) => {
 });
 window.onmessage = ({ data: m }) => {
   if (m.dock) return receiveDock(m.dock);
+  if (m.live) {
+    if (m.live.again && page === 'screen' && shot === 'live' && liveState === 'closed' && pb.screens().live) openLive();
+    return liveView?.receive(m.live);
+  }
   switch (m.type) {
     case 'state':
       if (m.soft && (dirty || s?.creating)) {
         // After an update of everything: new versions, but the edits stay.
         for (const k of ['standard', 'contents', 'built', 'updated']) s[k] = m[k];
-        break;
+        return;
       }
       if (s?.name !== m.name) said = '';
       s = m;
       enabled = s.enabled;
       dirty = false;
-      error = '';
-      if (!build?.running) build = null;
-      break;
+      if (page === 'image' || page === 'settings') renderBody();
+      return;
+    case 'close':
+      if (!document.querySelector('dialog[open]')) minimize('close');
+      return;
     case 'show':
       go(m.page);
-      if (m.select) pbNow.select(m.select);
+      if (m.item) pbQueue.select(m.item, m.reload);
+      if (m.shot) {
+        shot = m.shot;
+        renderBody();
+      }
       return;
     case 'settings':
       prefs = m;
+      if (m.note) pbStatus.done('settings', 'save', m.note.ok, m.note.text.split(/[.:] /)[0].replace(/\.$/, ''), m.note.text.length > 30 ? { output: () => m.note.text } : undefined);
+      else pbStatus.clear('settings', 'save');
       if (page === 'settings') renderBody();
       return;
     case 'network':
-      if (m.saved) savingDomains = false;
-      savingWeb = false;
-      netNote = undefined;
-      // What the user is typing stays, unless it was just saved.
-      if (m.saved?.ok) domainDraft = '';
+      if (m.saved) {
+        const back = undoList, now = m.domains;
+        savingDomains = false;
+        undoList = undefined;
+        // What the user is typing stays, unless it was just saved.
+        if (m.saved.ok) domainDraft = '';
+        pbStatus.done('network', 'list', m.saved.ok, m.saved.ok ? savingText || 'Saved' : 'Not saved', m.saved.ok
+          ? { undo: back && (() => { net = { ...net, domains: now }; saveList(back, 'Undone', false); }) }
+          : { output: () => m.saved.text });
+      }
+      if (m.webNote) pbStatus.done('network', 'web', m.webNote.ok, m.webNote.ok ? 'Web search ' + (m.webTools ? 'on' : 'off') : 'Not changed', m.webNote.ok ? undefined : { output: () => m.webNote.text });
       net = m;
       if (page === 'network') renderBody();
+      return;
+    case 'layout':
+      for (const [name, px] of Object.entries(m.widths || {})) pb.setWidth(name, px);
+      shut = m.widths?.shut === 1;
+      renderQueue();
       return;
     case 'max':
       maxed = m.value;
@@ -1167,8 +1300,8 @@ window.onmessage = ({ data: m }) => {
     case 'buildRequest':
       // A Build or Rebuild button elsewhere. Unsaved edits are not dropped or saved unasked.
       if (!dirty && !s?.creating) return send('buildSelected');
-      error = 'This page has unsaved changes. Press Build to save and build them.';
-      break;
+      pbStatus.done('image', 'build', false, 'Unsaved changes', { output: () => 'The image was edited and not built. Press Build on this page to save and build it.' });
+      return;
     case 'dates':
       dates = m.items;
       if (page === 'image' && !dirty && !s.creating && !build) renderBody();
@@ -1176,27 +1309,34 @@ window.onmessage = ({ data: m }) => {
     case 'build': {
       const fresh = !build?.running;
       build = { ...m, running: true };
-      if (!fresh) return outputView();
-      break;
+      if (fresh) pbStatus.run('image', 'build', m.clean ? 'Clearing' : m.title ? 'Building ' + m.title : 'Building', { since: m.started, cancel: () => send('cancelBuild') });
+      output?.fresh();
+      if (fresh && page === 'image') renderBody();
+      return;
     }
-    case 'built':
-      build = {
-        ...m,
-        runningSession: m.running,
-        running: false,
-        bad: /Debian has no package ([a-z0-9+.-]*[a-z0-9+])/.exec(m.error || '')?.[1],
-      };
-      logsOpen = false;
+    case 'built': {
+      const lines = m.lines || [];
+      build = { ...m, running: false, bad: /Debian has no package ([a-z0-9+.-]*[a-z0-9+])/.exec(m.error || '')?.[1] };
+      const text = m.clean ? (m.ok ? /[\d.]+ ?[KMGT]?B/.exec(lines.at(-1) || '')?.[0] : '') : '';
+      pbStatus.done('image', 'build', m.ok, m.clean ? (m.ok ? (text ? text + ' freed' : 'Cache cleared') : 'Cache not cleared') : m.ok ? 'Built' : 'Build failed',
+        m.ok && !m.clean ? undefined : { output: () => [m.ok ? '' : m.error, ...lines].filter(Boolean).join('\n') || 'No output.' });
       if (page === 'image') renderBody();
       return;
-    case 'error':
+    }
+    case 'error': {
       if (m.action === 'win' && ['chunk', 'dropStart', 'dropDir', 'dropEnd'].includes(m.kind)) ack?.fail(m.text);
-      error = missing && m.kind === 'updates' ? '' : m.text;
       checking = false;
       waiting = '';
-      if (m.action === 'build' || m.action === 'updateAll') build = null;
-      savingDomains = savingWeb = false;
-      break;
+      if (missing && m.kind === 'updates') return;
+      const where = { build: 'image', updateAll: 'image', cleanCache: 'image', select: 'image', use: 'image', new: 'image', duplicate: 'image', delete: 'image', file: 'image', findPackage: 'image', checkPackages: 'image', win: 'settings', settings: 'settings', saveDomains: 'network', webTools: 'network', domainFile: 'network' }[m.action] || page;
+      if (['build', 'updateAll', 'cleanCache'].includes(m.action)) build = null;
+      if (where === 'network') savingDomains = false;
+      const key = { image: 'build', settings: m.action === 'win' ? 'tools' : 'save', network: m.action === 'webTools' ? 'web' : 'list' }[where] || 'error';
+      const text = m.text.replace(/^(Error: )+/, '');
+      pbStatus.done(where, key, false, text.split(/\. |\n/)[0].replace(/\.$/, ''), { output: () => text });
+      renderBody();
+      return;
+    }
     case 'ack':
       ack?.ok();
       return;
@@ -1216,9 +1356,10 @@ window.onmessage = ({ data: m }) => {
       break;
     case 'progress':
       progress = m.text;
-      error = '';
-      if (page !== 'settings') return;
-      break;
+      if (progress) pbStatus.run('settings', 'tools', progress, { cancel: () => win('cancel') });
+      else pbStatus.clear('settings', 'tools');
+      if (page === 'settings') softBody();
+      return;
     case 'results':
       if (query.trim() !== m.query) return;
       results = m.items;
@@ -1245,5 +1386,65 @@ window.onmessage = ({ data: m }) => {
   }
   render();
 };
-pbNow.connect((dock) => api.postMessage({ dock }));
+// ---- Search -----------------------------------------------------------------------------
+
+/** Every action in one list: type a part of its name. */
+function openSearch() {
+  if (document.querySelector('dialog')) return;
+  const v = pbQueue.state, img = (n) => 'Image ' + label(n);
+  const actions = [
+    ...(v?.net?.blocked || []).slice(0, 50).map((b) => ['Allow ' + b.domain, 'Network', () => act('allowSession', b.domain)]),
+    ...(net?.domains || []).map((d) => ['Close ' + d, 'Network', () => { go('network'); saveList(net.domains.filter((x) => x !== d), d + ' closed'); }]),
+    ...Object.entries(PAGES).map(([k, t]) => [t, 'Page', () => go(k)]),
+    ...(v?.project && !v.starting ? [v.session ? ['Stop session', 'Session', () => act('stop')] : logic.setupLeft(v).length ? null : ['Start session', 'Session', startSession]] : []),
+    ['Update all images', 'Image', () => { go('image'); send('updateAll'); }],
+    s?.canClean ? ['Clear the build cache', 'Image', () => { go('image'); send('cleanCache'); }] : null,
+    ...(s?.names || []).filter(() => !dirty && !s.creating).map((n) => [img(n), 'Image', () => { send('select', n); go('image'); }]),
+    ['Replace key', 'Settings', () => setting('setToken')],
+    ['Windows tools', 'Settings', () => go('windows')],
+  ].filter(Boolean);
+  let at = 0, found = [];
+  const input = h('input'), list = h('div.hl'), d = h('dialog.find-box', input, list);
+  input.placeholder = 'Action, domain or page';
+  input.setAttribute('aria-label', 'Search');
+  const run = (x) => {
+    d.remove();
+    x[2]();
+  };
+  const show = () => {
+    const words = input.value.trim().toLowerCase().split(/\s+/);
+    found = actions.filter(([t, where]) => words.every((w) => (t + ' ' + where).toLowerCase().includes(w))).slice(0, 12);
+    at = Math.max(0, Math.min(at, found.length - 1));
+    list.replaceChildren(...(found.length ? found.map((x, i) => btn([h('span.cut', x[0]), h('small', x[1])], () => run(x), i === at ? 'on' : '')) : [h('p.none', 'Nothing found.')]));
+  };
+  input.oninput = () => {
+    at = 0;
+    show();
+  };
+  input.onkeydown = (e) => {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      at += e.key === 'ArrowDown' ? 1 : -1;
+      show();
+    }
+    if (e.key === 'Enter' && found[at]) {
+      e.preventDefault();
+      run(found[at]);
+    }
+  };
+  d.onclick = (e) => e.target === d && d.remove();
+  d.onclose = () => d.remove();
+  document.body.append(d);
+  d.showModal();
+  show();
+  input.focus();
+}
+document.addEventListener('keydown', (e) => {
+  if (!(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== 'k' || liveState === 'control') return;
+  e.preventDefault();
+  openSearch();
+});
+
+pbQueue.connect((dock) => api.postMessage({ dock }));
+render();
 send('ready');

@@ -23,6 +23,9 @@ export interface FileDiff {
   lines: DiffLine[];
   /** Lines left out at the end. */
   more: number;
+  /** All added and removed lines, also those left out. Absent when nothing was compared. */
+  plus?: number;
+  minus?: number;
 }
 
 type Read = { status: 'ok'; data: Buffer } | { status: 'large' | 'link' | 'folder' | 'missing' };
@@ -171,7 +174,7 @@ function compare(a: string[], b: string[]): (' ' | '+' | '-')[] {
 }
 
 /** Changed lines with a few lines around them. */
-export function diffLines(before: Buffer, after: Buffer): { lines: DiffLine[]; more: number } {
+export function diffLines(before: Buffer, after: Buffer): { lines: DiffLine[]; more: number; plus: number; minus: number } {
   const a = lines(before), b = lines(after);
   const ops = compare(a, b);
   const near = new Uint8Array(ops.length);
@@ -198,7 +201,7 @@ export function diffLines(before: Buffer, after: Buffer): { lines: DiffLine[]; m
     if (op !== '+') i++;
     if (op !== '-') j++;
   });
-  return { lines: out, more };
+  return { lines: out, more, plus: ops.filter((x) => x === '+').length, minus: ops.filter((x) => x === '-').length };
 }
 
 const none = (status: FileDiff['status'], note: string): FileDiff => ({ status, note, lines: [], more: 0 });

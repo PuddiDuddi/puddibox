@@ -12,13 +12,13 @@ puddibox lets it work on **one project folder** and keeps it away from everythin
 
 ## One panel for everything
 
-<img src="img/dock.png" align="right" width="300" alt="The puddibox panel in VS Code: the agent asks to open a domain, proposes a commit, and shows the changed files and a picture of the app it is testing.">
+<img src="img/dock.png" align="right" width="300" alt="The puddibox panel in VS Code: the session is running, the agent asks to open a domain and proposes a commit, and a picture shows the app it is testing.">
 
 **It asks, you click.** The agent needs a site or a package? You see the name and the reason, and you decide: for this session, for the project, or no.
 
 **You see what it sees.** When it tests an app with a window, the picture is in the panel. You can take over the mouse.
 
-**Nothing slips in.** The agent cannot commit. Every changed file waits for you, and files that can run code are marked.
+**Nothing slips in.** The agent cannot commit. Every changed file waits for you. Files that Windows runs by itself and Git does not show are listed on their own.
 
 **It can test on real Windows.** Turn on Windows Sandbox and the agent gets a throwaway Windows without internet for installers and `.exe` files.
 
@@ -26,25 +26,32 @@ puddibox lets it work on **one project folder** and keeps it away from everythin
 
 <br clear="right">
 
+## See the whole session at a glance
+
+**Maximize** opens the full page: the last hour of traffic, the changes, the test screen, the containers of all projects, your usage and the disk.
+What waits for you is always in the **Queue** on the right.
+
+<img src="img/session.png" alt="The Session page: a graph of tokens, connections and blocked requests, tiles for changes, screen, containers, usage and disk, the settings of the session, and the queue with a commit proposal.">
+
 ## Review it like a pull request
 
-The agent proposes a commit. You read the diff in VS Code, leave notes on lines and send them back, or click **Commit**.
+The agent proposes a commit. You read the differences, pick the files, send comments back, or click **Commit**.
 It all happens in your local Git: no GitHub needed, and nothing is pushed.
 
-<img src="img/now.png" alt="The Now tab: a proposed commit and the changed files, the difference of one file, and the running session with a blocked domain and a picture of the tested app.">
+<img src="img/changes.png" alt="The Changes page: a proposed commit with the differences of each file, buttons to open, discard or comment on a file, and the queue with a request to open a domain.">
 
 ## Click together the tools it needs
 
 Python, Node.js, Go, Rust, Java, C++, .NET or any Debian package. One button updates everything, and you get a reminder after 7 days.
 
-<img src="img/images.png" alt="The Image tab: languages as switches, packages as a list, and what every image already has.">
+<img src="img/images.png" alt="The Image page: languages as switches, packages as a list, build commands, and what every image already has.">
 
 ## Open only the sites it needs
 
 Everything is closed at the start. Templates open npm, PyPI, Cargo and others with one click. You see what was blocked,
-and each request to the AI service with its model, tokens and time. The log never holds your conversation.
+how much data went to each site, and each request to the AI service with its model, tokens and time. The log never holds your conversation.
 
-<img src="img/network.png" alt="The Network tab: blocked and allowed domains with their number of requests, the requests to the AI service, and templates for package managers, documentation and GitHub.">
+<img src="img/network.png" alt="The Network page: a graph of the last hour, blocked and open domains with their connections and the data sent, and ready sets of domains for package managers.">
 
 Web search by the AI service itself is off, because it would go around this list. You can allow it for a project.
 

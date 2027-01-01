@@ -7,7 +7,6 @@ import { SessionWatcher } from '../types';
 import { currentProjectPath, getProjectStatus, launcherPath } from '../launcher';
 import { frameList, validPNG, question } from '../recipes';
 import { runWslc, wslcPath } from '../wslc';
-import { liveView, panel } from '../panels';
 import { runLauncher } from '../terminal';
 import { webServers } from '../preview';
 import { DomainQuestion, alreadyOpen, domainQuestion, openDomains } from '../domainAsk';
@@ -35,7 +34,7 @@ function readQuestion(dir: string) {
 export function runtime(
   ctx: vscode.ExtensionContext,
   watcher: SessionWatcher,
-  screen: { visible: () => boolean; post: (data: object) => void },
+  screen: { visible: () => boolean; post: (data: object) => void; show: (item: string) => void },
 ) {
   let key = '',
     agent = '',
@@ -56,8 +55,6 @@ export function runtime(
     polling = false,
     checking = false,
     disposed = false;
-  let viewer: vscode.WebviewPanel | undefined,
-    viewerKey = '';
   const cache = new Map<string, Buffer>();
   const rejected = new Set<string>();
   let sent = '',
@@ -94,7 +91,7 @@ export function runtime(
             'Show request',
           )
           .then((p) => {
-            if (p) void vscode.commands.executeCommand('puddibox.dock.focus');
+            if (p) screen.show('command' in q ? 'win' : 'domains' in q ? 'site' : 'install');
           });
       }
   }
@@ -130,8 +127,6 @@ export function runtime(
     if (checking || disposed) return;
     checking = true;
     try {
-      // The live view belongs to its session, not to the project that the dock shows.
-      if (viewer && !watcher.sessions.some((s) => s.running && sessionKey(s) === viewerKey)) viewer.dispose();
       const p = currentProjectPath() || '';
       const st = p && watcher.sessions.some((s) => s.running) ? await getProjectStatus(p) : null;
       if (disposed || p !== (currentProjectPath() || '')) return;
@@ -229,7 +224,7 @@ export function runtime(
       live = !!state?.running;
       const names: string[] = [];
       for (const f of state?.frames ?? []) {
-        if (names.length >= 5 || !screen.visible() || key !== id) break;
+        if (names.length >= 10 || !screen.visible() || key !== id) break;
         if (rejected.has(f.name)) continue;
         if (!cache.has(f.name)) {
           const b = await png(agent, f.name);
@@ -265,7 +260,6 @@ export function runtime(
   ctx.subscriptions.push(watcher.onDidChange(ready), {
     dispose() {
       disposed = true;
-      viewer?.dispose();
       clearInterval(a);
       clearInterval(b);
       key = '';
@@ -273,39 +267,19 @@ export function runtime(
     },
   });
   ready();
-  function showLive() {
-    viewer?.dispose();
-    const v = liveView(ctx, agent);
-    viewer = v;
-    const s = watcher.sessions.find((x) => x.running && x.agentContainer === agent);
-    viewerKey = s ? sessionKey(s) : '';
-    v.onDidDispose(() => {
-      if (viewer === v) viewer = undefined;
-    });
-  }
+  /** The Screen page: one screenshot, or the live view. */
+  const showScreen = (shot: string) => void vscode.commands.executeCommand('puddibox.images', { screen: shot });
   async function handle(action: string, arg?: string) {
     if (!connected()) return;
     const id = key;
-    if (action === 'frame' && arg && cache.has(arg)) {
-      const p = panel(
-        ctx,
-        'frame',
-        'Sandbox · ' + arg.slice(14, -4),
-        '<img id="frame" alt="Sandbox test frame">',
-        'frame',
-      );
-      const bytes = Uint8Array.from(cache.get(arg)!).buffer;
-      p.webview.onDidReceiveMessage((m) => {
-        if (m?.type === 'ready') void p.webview.postMessage({ bytes });
-      });
-    }
-    if (action === 'live' && live) showLive();
+    if (action === 'frame' && arg && cache.has(arg)) showScreen(arg);
+    if (action === 'live' && live) showScreen('live');
     if (action === 'openServer' && canGui && arg && /^\d{1,5}$/.test(arg)) {
       const w = webServers(agent);
       if (!w || ![...w.open, ...w.loopback].includes(Number(arg))) return;
       const r = await runWslc(['exec', '-u', 'claude', agent, gui, 'open', arg], { timeoutMs: 20000 });
       if (id !== key) return;
-      if (!r.code) showLive();
+      if (!r.code) showScreen('live');
       else {
         const why = r.stderr.trim().split(/\r?\n/).at(-1)?.slice(0, 200);
         const pick =

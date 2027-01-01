@@ -44,6 +44,8 @@ export interface ReviewChange {
   detail: string;
   /** Why Windows would run it; from newer launchers. */
   reason?: string;
+  /** Git lists the file as a change, so a review of the changes shows it too; from newer launchers. */
+  inGit?: boolean;
 }
 
 export interface LastReview {
@@ -53,6 +55,8 @@ export interface LastReview {
   /** "session": at the end of a session; "leftover": at the start, for a session killed earlier. */
   kind: 'session' | 'leftover';
   exitCode: number;
+  /** Files left out, because they are exactly as in the last commit; from newer launchers. */
+  committed?: number;
   changes: ReviewChange[];
 }
 
@@ -89,8 +93,22 @@ export interface SessionInfo {
   running: boolean;
 }
 
+/** One container of a session: also of one that ended, when it was not removed. */
+export interface SessionPart {
+  /** Id of the project. */
+  id: string;
+  role: ContainerRole;
+  /** Id of the container. */
+  container: string;
+  running: boolean;
+  createdAt?: number;
+}
+
 export interface SessionWatcher extends vscode.Disposable {
   readonly sessions: readonly SessionInfo[];
+  readonly parts: readonly SessionPart[];
+  /** When the agent of a project was last seen to end (ms). */
+  readonly ended: ReadonlyMap<string, number>;
   readonly onDidChange: vscode.Event<readonly SessionInfo[]>;
   refresh(): Promise<void>;
 }

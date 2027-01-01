@@ -18,7 +18,7 @@ let statusFails = false,
   badFrame = false,
   openCode = 0;
 const warnings = [],
-  panels = [];
+  opened = [];
 const project0 = project;
 const fake = {
   EventEmitter: class {},
@@ -28,23 +28,8 @@ const fake = {
     showWarningMessage: async (m) => {
       warnings.push(m);
     },
-    createWebviewPanel: () => {
-      const gone = [];
-      const p = {
-        visible: true,
-        disposed: false,
-        webview: { asWebviewUri: String, cspSource: '', onDidReceiveMessage() {}, postMessage() {} },
-        onDidDispose: (f) => gone.push(f),
-        onDidChangeViewState() {},
-        dispose() {
-          p.disposed = true;
-          gone.forEach((f) => f());
-        },
-      };
-      panels.push(p);
-      return p;
-    },
   },
+  commands: { executeCommand: async (...a) => void opened.push(a) },
   Uri: { joinPath: (...a) => a.join('/') },
   ViewColumn: { Beside: -2, Active: -1 },
 };
@@ -67,7 +52,7 @@ Module._load = function (id, ...args) {
   return load.call(this, id, ...args);
 };
 const { runtime } = require('../out/dock/runtime');
-const { groupSessions } = require('../out/sessions');
+const { groupSessions, sessionParts, proxyState, removeLeftProxies } = require('../out/sessions');
 const { safeChild } = require('../out/localTools');
 Module._load = load;
 const id = 'de2c9ec1-f04b-4c9b-b9aa-3ee5e5278b60';
@@ -133,26 +118,22 @@ test('fake wslc: frame cache, typed answers and Windows file watcher', async (t)
   await rt.handle('allowWin', id);
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'wsb-answer.json'))), { schema: 1, id, answer: 'session' });
 });
-test('live view and questions survive a failed status read and a project change', async (t) => {
+test('live view and screenshots open in the page; questions survive a failed status read and a project change', async (t) => {
   packages = ['curl'];
-  const { rt, messages, watcher } = fixture(t, true);
+  const { rt, messages } = fixture(t, true);
   await wait(30);
   await rt.handle('live');
-  const live = panels.at(-1);
+  await rt.handle('frame', messages.findLast((m) => m.type === 'frames').frames[0].name);
+  await rt.handle('frame', 'not-shown.png');
+  assert.deepEqual(opened, [['puddibox.images', { screen: 'live' }], ['puddibox.images', { screen: name }]]);
   statusFails = true;
   await wait(1100);
-  assert.equal(live.disposed, false);
   assert(messages.findLast((m) => m.type === 'questions').state.install);
   statusFails = false;
   project = path.resolve('src');
   await wait(1100);
-  assert.equal(live.disposed, false);
   assert.equal(messages.findLast((m) => m.type === 'questions').state.install, undefined);
   project = project0;
-  await wait(1100);
-  watcher.sessions[0].running = false;
-  await wait(1100);
-  assert.equal(live.disposed, true);
 });
 test('a rejected frame is read once; a failed Open tells the user', async (t) => {
   badFrame = true;
@@ -198,6 +179,32 @@ test('helper containers cannot become the project proxy', () => {
   ]);
   assert.equal(session.length, 1);
   assert.equal(session[0].egressContainer, undefined);
+});
+test('proxies without their agent: starting, stopping or left behind', async () => {
+  const at = Date.parse('2027-01-01T20:00:00Z'), sec = 1000;
+  const box = (role, n, more) => ({ ID: n.repeat(64), Names: 'box-' + n, Image: 'x', Networks: '', Command: '', CreatedAt: '2027-01-01 20:00:00 +0000 GMT', State: 'running', Labels: `puddibox.role=${role},puddibox.id=x`, ...more });
+  const proxies = [box('api', 'a'), box('egress', 'b'), box('preview', 'e')], other = box('agent', 'c', { Labels: 'puddibox.role=agent,puddibox.id=y' }), others = [other, box('egress', 'f', { Labels: 'puddibox.role=egress,puddibox.id=y' })];
+  const state = (list, ended, now) => proxyState(sessionParts(list), 'x', ended, at + now * sec);
+  assert.equal(state([...proxies, box('agent', 'd')], undefined, 999), undefined);
+  assert.equal(state([other], undefined, 999), undefined);
+  assert.equal(state(proxies, undefined, 30), 'starting');
+  assert.equal(state(proxies, undefined, 130), 'left');
+  assert.equal(state(proxies, at + 500 * sec, 510), 'stopping');
+  assert.equal(state(proxies, at + 500 * sec, 561), 'left');
+  // The end of an earlier session says nothing about proxies that started after it.
+  assert.equal(state(proxies, at - 500 * sec, 30), 'starting');
+  assert.equal(state(proxies.map((c) => ({ ...c, State: 'exited' })), undefined, 999), undefined);
+
+  const run = (list) => {
+    const done = [], gone = new Set(), all = [...list, ...others];
+    cp.execFile = (file, args, opts, cb) => { done.push(args.join(' ')); if (args[1] === 'rm') gone.add(args[2]); cb(null, '', ''); };
+    const w = { refresh: async () => { w.parts = sessionParts(all.filter((c) => !gone.has(c.ID))); }, parts: [], ended: new Map() };
+    return removeLeftProxies(w).then((error) => ({ done, error }));
+  };
+  const [a, b] = [proxies[0].ID, proxies[1].ID];
+  assert.deepEqual(await run(proxies), { done: [`container stop -t 2 ${a}`, `container rm ${a}`, `container stop -t 2 ${b}`, `container rm ${b}`], error: undefined });
+  // A session that started meanwhile is not touched, and neither is the one of another project.
+  assert.deepEqual((await run([...proxies, box('agent', 'd')])).done, []);
 });
 test('file imports refuse reserved names, traversal and Windows streams', () => {
   for (const bad of ['..', '.', 'NUL.exe', '_installers', 'file:stream', 'a/b', 'a\\b', 'x.'])

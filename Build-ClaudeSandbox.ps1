@@ -7,7 +7,8 @@
   Every folder agent\images\<name> with a Dockerfile is an extra agent image with more tools,
   claude-sandbox:<name>. It is built when -Images names it, and rebuilt on every later run, so
   all images have the same agent versions.
-  The agents are the one chosen in the puddibox Settings tab and those built before (agents in settings.json).
+  After a build, the oldest layers above 10 GB are deleted from the build cache of wslc.
+  The agents are the one chosen in the puddibox Settings page and those built before (agents in settings.json).
 
 .EXAMPLE
   .\Build-ClaudeSandbox.ps1
@@ -15,6 +16,7 @@
   .\Build-ClaudeSandbox.ps1 -Agents claude=2.1.352        # an exact version
   .\Build-ClaudeSandbox.ps1 -Update            # everything new: Debian packages, languages, tools
   .\Build-ClaudeSandbox.ps1 -Images web        # also build claude-sandbox:web
+  .\Build-ClaudeSandbox.ps1 -CleanCache        # only empty the build cache and shrink the disk file
 #>
 [CmdletBinding()]
 param(
@@ -23,9 +25,49 @@ param(
     # Without it, only the agents get new versions and the rest comes from the build cache.
     [switch]$Update,
     # Extra images to build: folder names in agent\images, comma separated.
-    [string[]]$Images = @()
+    [string[]]$Images = @(),
+    # Deletes the whole build cache, then shrinks the disk file of wslc if no container runs. Windows asks
+    # for administrator rights. Builds nothing; images and volumes stay.
+    [switch]$CleanCache
 )
 $ErrorActionPreference = 'Stop'
+
+# wslc has no command for its build cache, and every -Update leaves the old layers there. wslc runs
+# Docker in its VM, so Docker deletes them. A failure is only a warning in a build: the images are fine.
+function Clear-BuildCache([string[]]$Limit = @()) {
+    $out = [IO.Path]::GetTempFileName()
+    $err = [IO.Path]::GetTempFileName()
+    try {
+        $p = Start-Process wslc -ArgumentList (@('system', 'session', 'run', '/usr/bin/docker', 'builder', 'prune', '-af') + $Limit) `
+            -NoNewWindow -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
+        $null = $p.Handle  # Windows PowerShell has no exit code without it.
+        # "session run" can stay open after the command is done, so the last line counts too.
+        $total = '(?m)^Total(?: reclaimed space)?:\s*(\S+)'
+        $until = (Get-Date).AddMinutes(15)
+        while (-not $p.WaitForExit(500)) {
+            if ("$(Get-Content -Raw -LiteralPath $out)" -match $total) { if (-not $p.WaitForExit(3000)) { $p.Kill() }; break }
+            if ((Get-Date) -gt $until) { $p.Kill(); throw 'no answer after 15 minutes' }
+        }
+        if ("$(Get-Content -Raw -LiteralPath $out)" -match $total) { return "Build cache: $($Matches[1]) deleted" }
+        $why = "$(Get-Content -Raw -LiteralPath $err)".Trim()
+        if ($p.ExitCode -ne 0) { throw $(if ($why) { $why } else { "exit code $($p.ExitCode)" }) }
+        return 'Build cache: nothing to delete'
+    }
+    finally { Remove-Item -LiteralPath $out, $err -Force -ErrorAction SilentlyContinue }
+}
+if ($CleanCache) {
+    # Any wslc command starts the VM, which "session run" needs.
+    $null = wslc image list
+    if ($LASTEXITCODE -ne 0) { throw 'wslc image list failed' }
+    try { $done = Clear-BuildCache }
+    catch { Write-Host "The build cache was not cleared: $_"; exit 1 }
+    Write-Host $done
+    . (Join-Path $PSScriptRoot 'lib\disk.ps1')
+    try { $disk = Compress-WslcDisk } catch { $disk = "Disk file not shrunk: $_" }
+    # The page shows the last line.
+    Write-Host "$done. $disk"
+    return
+}
 
 # Extra images: the requested ones plus those built before. "powershell -File" passes "a,b" as
 # one string, so split it here.
@@ -164,6 +206,10 @@ try {
         foreach ($old in ($before | Select-Object -Unique)) { if ($now -cnotcontains $old) { & wslc image rm $old *> $null } }
         $ErrorActionPreference = 'Stop'
     }
+
+    # Docker keeps the layers that were used last, so the next build stays fast.
+    try { Write-Host (Clear-BuildCache '--keep-storage', '10GB') }
+    catch { Write-Warning "The build cache was not cleaned: $_" }
 
     if ($failed) { throw ($failed -join ' ') }
     $built = @('claude-sandbox:local') + @($extra | ForEach-Object { "claude-sandbox:$_" }) + @('claude-egress-proxy:local', 'claude-api-proxy:local')

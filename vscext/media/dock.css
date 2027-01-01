@@ -26,23 +26,26 @@ body.theme-vscode {
   flex: none;
   white-space: nowrap;
 }
+.brand button {
+  flex: none;
+}
 .state {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 0 8px;
-  padding: 12px 14px 4px;
+  display: grid;
+  gap: 6px;
+  padding: 12px 14px 10px;
+  border-bottom: 1px solid var(--line);
   flex: none;
   min-width: 0;
 }
 .state h1 {
   font-size: 18px;
-  max-width: 100%;
 }
-.bar {
-  border-bottom: 1px solid var(--line);
-  padding-top: 4px;
-  gap: 6px;
+.state .line {
+  flex-wrap: nowrap;
+}
+.state .line > button,
+.state .line > .menu {
+  flex: none;
 }
 .sb {
   flex: 1;
@@ -54,62 +57,14 @@ body.theme-vscode {
 .sb > * {
   flex: none;
 }
-.block.start {
-  padding-top: 12px;
-}
-.block.start > .primary {
-  padding-block: 8px;
-}
 .block.after {
   padding-top: 8px;
 }
 .block.after button.primary {
   white-space: normal;
 }
-.lead {
-  padding: 0 14px 8px;
-}
 .head.danger > span:first-child {
   color: var(--danger);
-}
-.alert-item .reason {
-  overflow-wrap: anywhere;
-  max-height: 80px;
-  overflow: auto;
-}
-.else {
-  border-top: 1px solid var(--line);
-  color: var(--muted);
-  margin-top: 12px;
-}
-.cap {
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.08em;
-  color: var(--muted);
-  padding: 10px 14px 4px;
-}
-.sess {
-  display: flex;
-  gap: 8px;
-  padding: 6px 14px;
-  min-width: 0;
-  color: var(--text);
-}
-.sess.on {
-  background: var(--raised);
-}
-.sess .row {
-  gap: 4px;
-}
-.sess .row button {
-  font-size: 12px;
-  padding-left: 0;
-}
-.sess small {
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 .version {
   align-self: flex-end;
@@ -118,4 +73,18 @@ body.theme-vscode {
   font-size: 11px;
   flex: none;
   margin-top: auto;
+}
+/* The session of this project while the page is open: its state, and Stop on the right. */
+.own {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.own > .status {
+  flex: 1;
+  min-width: 0;
+  flex-wrap: nowrap;
+}
+.own > button {
+  flex: none;
 }

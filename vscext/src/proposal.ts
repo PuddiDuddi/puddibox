@@ -37,11 +37,12 @@ export function readProposal(text: string): Proposal | undefined {
 export const takes = (p: Proposal, file: string): boolean =>
   !p.files.length || p.files.some((f) => f === '.' || f === file || file.startsWith(f.replace(/\/$/, '') + '/'));
 
-export interface Remark { path: string; line: number; code: string; text: string }
+/** Without a line: about the whole file. */
+export interface Remark { path: string; line?: number; code: string; text: string }
 
 /** The answer that ask-commit prints for the agent. */
 export function remarksText(general: string, remarks: readonly Remark[]): string {
   const parts = general.trim() ? [general.trim()] : [];
-  for (const r of remarks) parts.push(`${r.path}:${r.line}\n${r.code.trim() ? `  > ${r.code.trim().slice(0, 200)}\n` : ''}  ${r.text.trim().replace(/\n/g, '\n  ')}`);
+  for (const r of remarks) parts.push(`${r.path}${r.line === undefined ? '' : `:${r.line}`}\n${r.code.trim() ? `  > ${r.code.trim().slice(0, 200)}\n` : ''}  ${r.text.trim().replace(/\n/g, '\n  ')}`);
   return parts.join('\n\n').slice(0, 60000);
 }

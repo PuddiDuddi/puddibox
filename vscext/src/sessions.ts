@@ -1,7 +1,7 @@
 import { spawn, ChildProcess } from 'child_process';
 import * as vscode from 'vscode';
-import { AuthMode, ContainerRole, SessionInfo, SessionMode, SessionWatcher, WslcContainer } from './types';
-import { listContainers, parseLabels, wslcPath } from './wslc';
+import { AuthMode, ContainerRole, SessionInfo, SessionMode, SessionPart, SessionWatcher, WslcContainer } from './types';
+import { listContainers, parseLabels, runWslc, wslcPath } from './wslc';
 
 const ID_RE = /^[a-z0-9][a-z0-9_.-]*$/;
 const NAME_PREFIX: Record<ContainerRole, string> = { agent: 'claude-', api: 'claude-api-', egress: 'claude-proxy-' };
@@ -100,14 +100,57 @@ export function groupSessions(containers: readonly WslcContainer[]): SessionInfo
   return out.sort((a, b) => a.id.localeCompare(b.id));
 }
 
-function keyOf(sessions: readonly SessionInfo[]): string {
-  return JSON.stringify(sessions.map((s) => ({ ...s, startedAt: s.startedAt?.getTime() })));
+export function sessionParts(containers: readonly WslcContainer[]): SessionPart[] {
+  const out: SessionPart[] = [];
+  for (const c of containers) {
+    const labels = parseLabels(c.Labels), role = roleOf(c, labels), id = role && idOf(c, role, labels);
+    if (role && id) out.push({ id, role, container: c.ID, running: c.State === 'running', createdAt: parseCreatedAt(c.CreatedAt)?.getTime() });
+  }
+  return out.sort((a, b) => a.container.localeCompare(b.container));
+}
+
+/** How long the launcher may take to remove the proxies, and to start the agent after them. */
+const STOP_MS = 60_000, START_MS = 120_000;
+
+/**
+ * Proxies that run without their agent: "starting" before it, "stopping" while the launcher removes them,
+ * "left" when nobody did. Undefined when the agent runs, or no proxy does.
+ */
+export function proxyState(parts: readonly SessionPart[], id: string, ended: number | undefined, now = Date.now()): 'starting' | 'stopping' | 'left' | undefined {
+  const mine = parts.filter((p) => p.id === id && p.running);
+  if (!mine.length || mine.some((p) => p.role === 'agent')) return undefined;
+  const newest = Math.max(...mine.map((p) => p.createdAt ?? 0));
+  if (ended !== undefined && newest <= ended) return now - ended < STOP_MS ? 'stopping' : 'left';
+  return now - newest < START_MS ? 'starting' : 'left';
+}
+
+/** Removes the proxies that were left behind, of all projects. Returns an error text, or undefined. */
+export async function removeLeftProxies(watcher: SessionWatcher): Promise<string | undefined> {
+  // The list on the screen can be old, and a session may have started meanwhile.
+  await watcher.refresh();
+  const left = new Set(watcher.parts.map((p) => p.id).filter((id) => proxyState(watcher.parts, id, watcher.ended.get(id)) === 'left'));
+  if (!left.size) return undefined;
+  const targets = watcher.parts.filter((x) => left.has(x.id) && x.role !== 'agent');
+  let error: string | undefined;
+  for (const p of targets.filter((x) => /^[0-9a-f]{12,64}$/.test(x.container))) {
+    await runWslc(['container', 'stop', '-t', '2', p.container]);
+    const r = await runWslc(['container', 'rm', p.container]);
+    if (r.code !== 0) error = (r.stderr || r.stdout).trim().slice(0, 500) || 'wslc failed';
+  }
+  await watcher.refresh();
+  return watcher.parts.some((p) => targets.some((t) => t.container === p.container)) ? error ?? 'The proxies are still there.' : undefined;
+}
+
+function keyOf(sessions: readonly SessionInfo[], parts: readonly SessionPart[]): string {
+  return JSON.stringify([sessions.map((s) => ({ ...s, startedAt: s.startedAt?.getTime() })), parts]);
 }
 
 export function createSessionWatcher(ctx: vscode.ExtensionContext): SessionWatcher {
   const emitter = new vscode.EventEmitter<readonly SessionInfo[]>();
   let sessions: readonly SessionInfo[] = [];
-  let key = keyOf(sessions);
+  let parts: readonly SessionPart[] = [];
+  const ended = new Map<string, number>();
+  let key = keyOf(sessions, parts);
   let disposed = false;
   let inFlight: Promise<void> | undefined;
   let again = false;
@@ -122,9 +165,11 @@ export function createSessionWatcher(ctx: vscode.ExtensionContext): SessionWatch
       const containers = await listContainers();
       if (disposed || !containers) return; // keep the last list when wslc fails
       const next = groupSessions(containers);
-      const nextKey = keyOf(next);
+      const nextParts = sessionParts(containers), nextKey = keyOf(next, nextParts);
       if (nextKey === key) return;
+      for (const s of sessions) if (s.running && !next.some((x) => x.running && x.id === s.id)) ended.set(s.id, Date.now());
       sessions = next;
+      parts = nextParts;
       key = nextKey;
       emitter.fire(sessions);
     } catch { /* never throw from timers */ }
@@ -198,6 +243,8 @@ export function createSessionWatcher(ctx: vscode.ExtensionContext): SessionWatch
 
   const watcher: SessionWatcher = {
     get sessions() { return sessions; },
+    get parts() { return parts; },
+    ended,
     onDidChange: emitter.event,
     refresh,
     dispose() {

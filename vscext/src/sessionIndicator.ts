@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import { currentProjectPath, getProjectStatus, launcherPath, onDidRefreshStatus, statusError } from './launcher';
-import { openAlerts } from './reviewState';
+import { outsideGit } from './dock/data';
+import { watchChanges } from './gitChanges';
 import { ProjectStatus, SessionInfo, SessionWatcher } from './types';
 
 /** Escapes text from containers or paths for a MarkdownString. */
@@ -16,6 +17,8 @@ export function registerSessionIndicator(ctx: vscode.ExtensionContext, watcher: 
   let known = false; // a status lookup has finished at least once
   let seq = 0;
   let current: SessionInfo | undefined;
+  /** Open findings of the last check that no commit can hold. */
+  let outside = 0;
   let recheck: NodeJS.Timeout[] = [];
 
   function render(): void {
@@ -49,7 +52,7 @@ export function registerSessionIndicator(ctx: vscode.ExtensionContext, watcher: 
       else if (s.mode === 'shell') text = '$(terminal) sandbox: shell';
       else text = '$(vm-running) sandbox';
     }
-    const alerts = s ? 0 : openAlerts(ctx, status.project, status.lastReview).length;
+    const alerts = s ? 0 : outside;
     if (alerts) { text += ` $(report) ${alerts}`; warn = true; }
     if (others > 0) text += ` +${others}`;
     item.text = text;
@@ -59,7 +62,7 @@ export function registerSessionIndicator(ctx: vscode.ExtensionContext, watcher: 
     tip.appendMarkdown(s
       ? `Session: ${s.mode}, auth: ${s.auth}, container ${esc(s.agentContainer)}\n\n`
       : 'No running session.\n\n');
-    if (alerts) tip.appendMarkdown(`$(report) ${alerts} alert(s): the agent created files that Windows would run. See the dock.\n\n`);
+    if (alerts) tip.appendMarkdown(`$(report) ${alerts} file(s) outside Git that Windows can run. See the dock.\n\n`);
     if (others > 0) tip.appendMarkdown(`${others} other running sandbox(es).\n\n`);
     tip.appendMarkdown('*Click to show or hide the puddibox dock*');
     item.tooltip = tip;
@@ -77,8 +80,10 @@ export function registerSessionIndicator(ctx: vscode.ExtensionContext, watcher: 
       return;
     }
     const st = await getProjectStatus(p, force);
+    const open = st?.lastReview ? (await outsideGit(ctx, st.project, st.lastReview)).length : 0;
     if (my !== seq) return;
     status = st;
+    outside = open;
     known = true;
     current = st ? watcher.sessions.find((x) => x.id === st.id) : undefined;
     render();
@@ -98,6 +103,8 @@ export function registerSessionIndicator(ctx: vscode.ExtensionContext, watcher: 
     vscode.window.onDidChangeActiveTextEditor(() => { void update(false); }),
     vscode.workspace.onDidChangeWorkspaceFolders(() => { void update(false); }),
   );
+  // Also when the Git extension of VS Code is ready, after the start.
+  watchChanges(ctx, () => { void update(false); });
   render();
   void update(false);
 }

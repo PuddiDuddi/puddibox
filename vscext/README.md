@@ -5,23 +5,33 @@ It needs the puddibox folder in `%USERPROFILE%\puddibox`; for another place set 
 
 ## Side bar (`Ctrl+Alt+P`)
 
-What needs you now:
+**Start session** and **Stop**, and what needs you now:
 
-- questions of the agent: a domain, a Debian package, or a command in Windows Sandbox
-- **Commit:** a commit that the agent proposes. **Review** opens it as one diff. The `+` next to a line adds a note, **Send notes**
-  sends them to the agent, and **Commit** saves exactly what you reviewed, without Git hooks. Nothing is pushed.
-- **Changes** since the last commit. `runs code` marks files that tests, builds, installs or CI execute.
-- **Check these:** the agent left files that Windows runs by itself.
+- requests of the agent: a domain, a Debian package, or a command in Windows Sandbox
+- **Commit proposal**, uncommitted changes after a session, and changes outside Git. **Review ↗** opens them on the page.
 - blocked domains, web servers, the test screen, and sessions of other projects
 
-## The puddibox page (**⚙**)
+**⚙** opens the settings in the side bar. While the page is on screen, the side bar shows only the sessions.
 
-| Tab | What it does |
+## The puddibox page (**Maximize ↗**)
+
+The menu on the left has one status line for each page. The **Queue** on the right holds the requests of the agent and what
+waits for a decision. It can be folded and resized. `Ctrl+K` searches pages and actions.
+
+| Page | What it does |
 |---|---|
-| Now | changes with their differences, the session, and what the next session uses |
-| Network | domains of the project, ready templates, blocked domains, **API requests**, provider web search, **Allow all sites** for one session |
-| Image | what is in each image, new images from language kits and Debian packages, **Update all** |
-| Settings | agent and key, folders, look, volumes, Windows Sandbox and its tools from winget |
+| Session | the last hour as a graph; changes, screen or web servers, containers of all projects, usage and disk; agent, image, commands, Windows Sandbox, **Web search**, **All public sites** |
+| Changes | everything that differs from the last commit, with the differences, and the commit |
+| Screen | screenshots and their comparison, the live view, ports of web servers |
+| Network | traffic and data sent for each domain, one field to find or add a domain, ready sets, **API requests** |
+| Image | what is in each image, new images from language kits and Debian packages, **Update all**, **Clear** for the build cache |
+| Settings | agent and key, folders, volumes, Windows Sandbox and its tools from winget |
+
+**Changes** is one review. A proposal of the agent only picks the files and gives the title. The box next to a file puts it in the
+commit or leaves it out, **Comment** writes to the agent, and **Open in editor** shows all files as one diff, where `+` comments on a line.
+**Commit** saves exactly what you saw, without Git hooks. Nothing is pushed. **Outside Git** lists files that Windows runs by itself and Git does not show.
+
+**↑** next to a domain is the data that the agent sent there. A connection counts when it ends.
 
 **API requests** lists the requests of the running session to the AI service: time, model, status, tokens and duration.
 `Refused` means that the proxy stopped a request before it left. The log never holds text of the conversation and ends with the session.

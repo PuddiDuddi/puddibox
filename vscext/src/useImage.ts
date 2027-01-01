@@ -32,11 +32,11 @@ export function grantDomains(ctx: vscode.ExtensionContext, project: string, id: 
   try {
     if (added.length) saveDomains(ctx, project, id, before, [...before, ...added]);
   } catch (e) {
-    void vscode.window.showWarningMessage(`puddibox: add these domains on the Network tab of puddibox: ${few(added)}. ${e instanceof Error ? e.message : String(e)}`);
+    void vscode.window.showWarningMessage(`puddibox: add these domains on the Network page of puddibox: ${few(added)}. ${e instanceof Error ? e.message : String(e)}`);
     return [];
   }
   void ctx.globalState.update(GRANTED, { ...all, [id]: [...new Set([...had, ...wanted])] });
-  if (added.length) void vscode.window.showInformationMessage(`puddibox: this project can now reach ${few(added)}. Change it on the Network tab of puddibox.`);
+  if (added.length) void vscode.window.showInformationMessage(`puddibox: this project can now reach ${few(added)}. Change it on the Network page of puddibox.`);
   return added;
 }
 

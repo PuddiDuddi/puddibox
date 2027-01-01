@@ -116,3 +116,50 @@ export function undoCommit(gitPath: string, project: string, c: Commit): Promise
     await refresh(run, c.paths);
   });
 }
+
+/** Larger files are not read for a view. They count as not shown. */
+const MAX_SHOWN = 64 * 1024 * 1024;
+
+export interface Shown { head: string; /** Per path the object that git would store, or "deleted". */ files: Map<string, string> }
+
+/**
+ * What a commit would hold, for files that are about to be shown. Writes nothing into the repository.
+ * A link, and a name or a size that is not handled here, is not in the answer.
+ */
+export function identify(gitPath: string, project: string, paths: readonly string[]): Promise<Shown> {
+  return withGit(gitPath, project, async (run) => {
+    const head = (await run(['rev-parse', '--verify', '-q', 'HEAD^{commit}'])).out.trim();
+    const files = new Map<string, string>();
+    const plain: string[] = [];
+    for (const p of paths) {
+      try {
+        const st = fs.lstatSync(path.join(project, p));
+        if (st.isFile() && st.size <= MAX_SHOWN && !/^"|[\r\n]/.test(p)) plain.push(p);
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code === 'ENOENT') files.set(p, 'deleted');
+      }
+    }
+    if (plain.length) {
+      const ids = (await run(['hash-object', '--stdin-paths'], { input: plain.join('\n') + '\n' })).out.trim().split('\n');
+      if (ids.length === plain.length) plain.forEach((p, i) => files.set(p, ids[i].trim()));
+    }
+    return { head, files };
+  });
+}
+
+/** Files that the commit would change and that were not shown as they are now. */
+export function notShown(shown: Shown | undefined, now: Snapshot): string[] {
+  const same = (p: string, v: string): boolean => {
+    const [mode, object] = v.split(' ');
+    return shown?.head === now.head && shown.files.get(p) === (v === 'deleted' ? v : object) && !/^1[26]0000$/.test(mode);
+  };
+  return [...now.files].filter(([p, v]) => !same(p, v)).map(([p]) => p).sort();
+}
+
+/** The paths that are in the index, which only the user writes. */
+export function trackedPaths(gitPath: string, project: string, paths: readonly string[]): Promise<string[]> {
+  return withGit(gitPath, project, async (run) => {
+    const all = new Set((await run(['ls-files', '-z'])).out.split('\0'));
+    return paths.filter((p) => all.has(p));
+  });
+}

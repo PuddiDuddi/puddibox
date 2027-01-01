@@ -11,6 +11,7 @@ interface GitChange { uri: vscode.Uri; originalUri: vscode.Uri; renameUri?: vsco
 interface GitRepository {
   rootUri: vscode.Uri;
   state: {
+    HEAD?: { commit?: string };
     indexChanges: GitChange[]; workingTreeChanges: GitChange[]; mergeChanges: GitChange[]; untrackedChanges?: GitChange[];
     onDidChange: vscode.Event<void>;
   };
@@ -30,13 +31,11 @@ export interface FileChange {
   kind: 'added' | 'changed' | 'deleted';
   /** Relative to the project, "/" separated. */
   path: string;
-  /** A tool on Windows or CI runs code from this file (tests, build, install). */
-  runs: boolean;
+  /** Time and size on disk. Another value means that the shown differences are old. */
+  stamp: string;
 }
 
 interface Entry extends FileChange { uri: vscode.Uri; original: vscode.Uri }
-
-const RUNS_RE = /(^|\/)(conftest\.py|setup\.py|noxfile\.py|pyproject\.toml|setup\.cfg|tox\.ini|package\.json|makefile|dockerfile|\.pre-commit-config\.yaml|\.gitlab-ci\.yml|\.devcontainer\.json)$|(^|\/)(\.github\/workflows|\.devcontainer|\.husky)\//i;
 
 let api: GitApi | undefined;
 
@@ -68,32 +67,36 @@ async function entries(project: string): Promise<Entry[] | undefined> {
     if (!rel || rel.startsWith('../') || path.isAbsolute(rel)) continue;
     const before = byPath.get(rel);
     const isNew = before ? before.kind === 'added' : ADDED.has(c.status) || !inHead(uri);
-    let exists = true;
-    try { fs.lstatSync(uri.fsPath); } catch { exists = false; }
+    let at: fs.Stats | undefined;
+    try { at = fs.lstatSync(uri.fsPath); } catch { /* deleted */ }
+    const exists = !!at;
     if (isNew && !exists) { byPath.delete(rel); continue; }
     byPath.set(rel, {
       kind: !exists ? 'deleted' : isNew ? 'added' : 'changed',
       path: rel,
-      runs: exists && RUNS_RE.test(rel),
+      stamp: at ? `${at.mtimeMs}:${at.size}` : '',
       uri,
       original: before ? before.original : RENAMED.has(c.status) ? c.originalUri : uri,
     });
   }
-  return [...byPath.values()].sort((a, b) => Number(b.runs) - Number(a.runs) || a.path.localeCompare(b.path));
+  return [...byPath.values()].sort((a, b) => a.path.localeCompare(b.path));
 }
 
-/** Undefined when the project is not the root of a git repository that VS Code has open. */
-export async function listChanges(project: string): Promise<FileChange[] | undefined> {
-  return (await entries(project))?.map(({ kind, path: p, runs }) => ({ kind, path: p, runs }));
+/** The last commit as the Git extension knows it. */
+export async function headCommit(project: string): Promise<string> {
+  return (await gitApi())?.repositories.find((r) => sameDir(r.rootUri.fsPath, project))?.state.HEAD?.commit ?? '';
 }
 
 export interface ChangedPath extends FileChange { /** The old name of a renamed file. */ from?: string }
 
-/** Like listChanges, for a commit. A folder (a nested repository) is not in it. */
+/**
+ * What a commit could hold. Undefined when the project is not the root of a git repository that VS Code
+ * has open. A folder (a nested repository) is not in it.
+ */
 export async function changedPaths(project: string): Promise<ChangedPath[] | undefined> {
-  return (await entries(project))?.filter((e) => !e.path.endsWith('/') && !isFolder(e.uri.fsPath)).map(({ kind, path: p, runs, original }) => {
+  return (await entries(project))?.filter((e) => !e.path.endsWith('/') && !isFolder(e.uri.fsPath)).map(({ kind, path: p, stamp, original }) => {
     const from = relOf(project, original);
-    return { kind, path: p, runs, from: from !== p ? from : undefined };
+    return { kind, path: p, stamp, from: from !== p ? from : undefined };
   });
 }
 function isFolder(file: string): boolean {
@@ -135,12 +138,10 @@ export async function gitPath(): Promise<string | undefined> {
 
 const relOf = (project: string, uri: vscode.Uri): string => path.relative(project, uri.fsPath).replace(/\\/g, '/');
 
-/** The diff of one file for the page. `alert`: a path of the last review, which git may not list. */
-export async function readDiff(project: string, rel: string, alert?: 'added' | 'changed'): Promise<FileDiff | undefined> {
+/** The diff of one changed file for the page. */
+export async function readDiff(project: string, rel: string): Promise<FileDiff | undefined> {
   const e = (await entries(project))?.find((x) => x.path === rel);
-  if (e) return fileDiff(await gitPath(), project, rel, e.kind === 'added' ? undefined : relOf(project, e.original), e.kind === 'deleted');
-  if (!alert) return undefined;
-  return fileDiff(await gitPath(), project, rel, alert === 'added' ? undefined : rel, false);
+  return e && fileDiff(await gitPath(), project, rel, e.kind === 'added' ? undefined : relOf(project, e.original), e.kind === 'deleted');
 }
 
 /** Puts one changed file back to the last commit, after a question. A new file goes to the Recycle Bin. */
@@ -156,7 +157,7 @@ export async function undoChange(project: string, rel: string): Promise<boolean>
   const detail = added
     ? 'The file is new since the last commit, so it is moved to the Recycle Bin.'
     : `${from !== rel ? `It was renamed from ${from} and gets that name back. ` : ''}All changes since the last commit are lost, also your own. This cannot be undone.`;
-  if ((await vscode.window.showWarningMessage(`Undo the changes in ${rel}?`, { modal: true, detail }, 'Undo this file')) !== 'Undo this file') return false;
+  if ((await vscode.window.showWarningMessage(`Discard the changes in ${rel}?`, { modal: true, detail }, 'Discard')) !== 'Discard') return false;
   // The agent or an editor may have been at work while the question was open.
   const now = await find();
   if (!now || now.kind !== e.kind || relOf(project, now.original) !== from || dirty()) throw Error(`${rel} changed meanwhile. Nothing was undone.`);

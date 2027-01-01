@@ -25,6 +25,12 @@ function loadStored(ctx: vscode.ExtensionContext): UsageSnapshot | undefined {
   return v;
 }
 
+/** What the page shows: the last values, or undefined while there are none or they are switched off. */
+let current: () => UsageSnapshot | undefined = () => undefined;
+export function usageNow(): UsageSnapshot | undefined {
+  return current();
+}
+
 export function registerUsage(ctx: vscode.ExtensionContext, watcher: SessionWatcher): void {
   const items: [vscode.StatusBarItem, vscode.StatusBarItem] = [
     vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 200),
@@ -33,6 +39,7 @@ export function registerUsage(ctx: vscode.ExtensionContext, watcher: SessionWatc
   items.forEach((i) => (i.command = 'puddibox.usage.refresh'));
 
   let last = loadStored(ctx);
+  current = () => (wanted() ? last : undefined);
   let loginError: LoginError | undefined;
   let retryAfterAt = 0;
   let proxyState: ProxyState = 'no-session';
@@ -121,7 +128,7 @@ export function registerUsage(ctx: vscode.ExtensionContext, watcher: SessionWatc
   }, TICK_MS);
   ctx.subscriptions.push(
     ...items,
-    { dispose: () => clearInterval(timer) },
+    { dispose: () => { clearInterval(timer); current = () => undefined; } },
     watcher.onDidChange(() => {
       render();
       void refresh(false);

@@ -9,7 +9,8 @@ const Module = require('node:module'),
   load = Module._load;
 Module._load = (id, ...r) => (id === 'vscode' ? {} : load(id, ...r));
 const { fileDiff, restoreFile, readInside, diffLines, MAX_DIFF_BYTES } = require('../out/fileDiff');
-const { parseProxyLog } = require('../out/proxyLog');
+const { parseProxyLog, lastHour } = require('../out/proxyLog');
+const { readDisk } = require('../out/disk');
 const { parseApiLog } = require('../out/apiLog');
 const { covers } = require('../out/domains');
 const { loopbackClosed } = require('../out/hostChecks');
@@ -132,6 +133,26 @@ test('only denied HTTPS hosts of the proxy log count, and only real names', () =
   assert(!covers(['gstatic.com'], 'fonts.gstatic.com'));
 });
 
+test('the bytes sent to each host, with the log format of the proxy image', () => {
+  const conf = fs.readFileSync(path.join(__dirname, '../../proxy/squid.conf'), 'utf8');
+  const format = /^logformat puddibox (.+?)\r?$/m.exec(conf)[1];
+  assert(/^access_log stdio:\/dev\/stdout puddibox\r?$/m.test(conf));
+  const line = (method, url, sent, status = 'TCP_TUNNEL') => {
+    const v = { '%ts': '1767090000', '%03tu': '123', '%6tr': '    12', '%>a': '10.0.0.2', '%Ss': status, '%03>Hs': '200', '%<st': '3900', '%rm': method, '%ru': url, '%un': '-', '%Sh': 'HIER_DIRECT', '%<a': '1.2.3.4', '%mt': '-', '%>st': String(sent) };
+    return format.replace(/%(?:03tu|03>Hs|6tr|>st|<st|>a|<a|[A-Za-z]{2})/g, (k) => { assert(k in v, k); return v[k]; });
+  };
+  const log = parseProxyLog([
+    line('CONNECT', 'github.com:443', 1000), line('CONNECT', 'github.com:443', 5000067),
+    line('POST', 'http://plain.org/upload', 700, 'TCP_MISS'), line('POST', 'http://user@odd.org/', 9, 'TCP_MISS'),
+    line('CONNECT', 'evil.org:443', 55, 'TCP_DENIED'), line('GET', 'http://closed.org/', 55, 'TCP_DENIED'),
+    line('CONNECT', 'pypi.org:443', '').trimEnd(),
+  ].join('\n'));
+  const minute = 1767090000 / 60;
+  assert.deepEqual([...log.sent].map(([d, m]) => [d, ...m]), [['github.com', [minute, 5001067]], ['plain.org', [minute, 700]]]);
+  assert.deepEqual([...log.allowed], [['github.com', 2], ['plain.org', 1], ['pypi.org', 1]]);
+  assert.deepEqual([...log.denied], [['evil.org', 1]]);
+});
+
 test('the request log of the API proxy: newest first, sums of the session, and no odd values', () => {
   const sum = { n: 7, in: 1000, cached: 900, out: 50 };
   const line = (o) => 'api-proxy: request ' + JSON.stringify({ t: 1767090000, ms: 1200, path: '/v1/messages', sent: true, status: 200, sum, ...o });
@@ -155,6 +176,33 @@ test('the request log of the API proxy: newest first, sums of the session, and n
   assert.deepEqual(parseApiLog('').rows, []);
 });
 
+test('the graphs: connections per host and tokens, per minute of the last hour', () => {
+  const now = 1767090000000, minute = now / 60000;
+  const at = (ago, code, host) => `${now / 1000 - ago * 60}.123    12 10.0.0.2 ${code} 3900 CONNECT ${host}:443 - HIER_NONE/- -`;
+  const log = parseProxyLog([at(90, 'TCP_TUNNEL/200', 'pypi.org'), at(5, 'TCP_TUNNEL/200', 'pypi.org'), at(5, 'TCP_TUNNEL/200', 'pypi.org'), at(0, 'TCP_TUNNEL/200', 'pypi.org'), at(3, 'TCP_DENIED/403', 'evil.org')].join('\n'));
+  assert.deepEqual(lastHour(log.flow.get('pypi.org'), now), [[minute - 5, 2], [minute, 1]]);
+  assert.deepEqual(lastHour(log.flow.get('evil.org'), now), [[minute - 3, 1]]);
+  assert.equal(log.allowed.get('pypi.org'), 4);
+  const call = (ago, x) => 'api-proxy: request ' + JSON.stringify({ t: now / 1000 - ago * 60, ms: 1, path: '/v1/messages', sent: true, status: 200, sum: { n: 1 }, ...x });
+  const api = parseApiLog([call(70, { in: 9, out: 9 }), ...Array(150).fill(call(2, { in: 10, out: 1 })), call(1, {})].join('\n'), now);
+  // Every line counts, also beyond the rows that are listed.
+  assert.deepEqual(api.tokens, [[minute - 2, 1650]]);
+  assert.equal(api.rows.length, 100);
+});
+
+test('the disk file of wslc and its drive', async () => {
+  const base = path.join(root, 'disk');
+  assert.equal(await readDisk(base), undefined);
+  for (const [n, size] of [['a', 1000], ['b', 24]]) {
+    fs.mkdirSync(path.join(base, 'wslc/sessions', n), { recursive: true });
+    fs.writeFileSync(path.join(base, 'wslc/sessions', n, 'storage.vhdx'), Buffer.alloc(size));
+  }
+  fs.mkdirSync(path.join(base, 'wslc/sessions/empty'));
+  const d = await readDisk(base);
+  assert.equal(d.used, 1024);
+  assert(d.size > 0 && d.free >= 0 && d.free <= d.size);
+});
+
 test('hostLoopback counts only under session', () => {
   assert(loopbackClosed('session:\n  cpuCount: 4\n  hostLoopback: none\n'));
   assert(!loopbackClosed('session:\n  # hostLoopback: none\n'));
@@ -170,6 +218,6 @@ test('the start shortcuts do not use AltGr letters of Polish keyboards', () => {
 test('every file of the webviews is there and packaged', () => {
   const ignore = fs.readFileSync(path.join(__dirname, '../.vscodeignore'), 'utf8');
   assert.doesNotMatch(ignore, /^media/m);
-  for (const f of ['base.css', 'dock.css', 'studio.css', 'shared.js', 'dock.js', 'now.js', 'studio.js', 'frame.js'])
+  for (const f of ['base.css', 'dock.css', 'studio.css', 'shared.js', 'logic.js', 'settings.js', 'dock.js', 'queue.js', 'status.js', 'session.js', 'studio.js'])
     assert(fs.existsSync(path.join(__dirname, '../media', f)), f);
 });

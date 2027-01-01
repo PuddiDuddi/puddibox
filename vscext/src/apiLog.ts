@@ -1,6 +1,8 @@
 // The request log of the API proxy: one line "api-proxy: request {json}" per request, never any text
 // of the conversation. The agent chooses the model name and causes the errors, so each value is checked.
 
+import { Minutes, addMinute, lastHour } from './proxyLog';
+
 const LINE = /^api-proxy: request (\{.*\})$/;
 const PATH = /^(\/[a-z0-9_-]+){1,6}$/;
 const MODEL = /^[0-9A-Za-z][0-9A-Za-z._:/@[\]-]{0,79}$/;
@@ -31,6 +33,8 @@ export interface ApiLog {
   sum: { n: number; in: number; cached: number; out: number };
   /** Newest first. */
   rows: ApiRequest[];
+  /** Input and output tokens per minute of the last hour. */
+  tokens: Minutes;
 }
 
 const count = (v: unknown): number | undefined => (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? v : undefined);
@@ -53,15 +57,19 @@ function parseLine(text: string): { row: ApiRequest; sum: ApiLog['sum'] } | unde
   return { row, sum: { n, in: count(s?.in) ?? 0, cached: count(s?.cached) ?? 0, out: count(s?.out) ?? 0 } };
 }
 
-export function parseApiLog(text: string): ApiLog {
-  const log: ApiLog = { sum: { n: 0, in: 0, cached: 0, out: 0 }, rows: [] };
+export function parseApiLog(text: string, now = Date.now()): ApiLog {
+  const log: ApiLog = { sum: { n: 0, in: 0, cached: 0, out: 0 }, rows: [], tokens: [] };
+  const tokens = new Map<number, number>();
   const lines = text.split(/\r?\n/);
-  for (let i = lines.length - 1; i >= 0 && log.rows.length < MAX_ROWS; i--) {
+  for (let i = lines.length - 1; i >= 0; i--) {
     const m = LINE.exec(lines[i]);
     const p = m && parseLine(m[1]);
     if (!p) continue;
     if (!log.rows.length) log.sum = p.sum;
-    log.rows.push(p.row);
+    if (log.rows.length < MAX_ROWS) log.rows.push(p.row);
+    const n = (p.row.in ?? 0) + (p.row.out ?? 0);
+    if (n) addMinute(tokens, Math.floor(p.row.at / 60000), n);
   }
+  log.tokens = lastHour(tokens, now);
   return log;
 }

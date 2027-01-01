@@ -1,10 +1,10 @@
-// Parts that the side bar (dock.js) and the "Now" tab of the page (now.js) both draw. Every value is
+// Parts that the side bar (dock.js) and the page (queue.js, studio.js) both draw. Every value is
 // set with textContent: container names, paths, domains and file names come from the agent and are
 // never parsed as HTML.
 window.pb = (function () {
   'use strict';
   /** Set by the script that uses the parts. */
-  const pb = { act: () => {}, redraw: () => {}, root: document.body };
+  const pb = { act: () => {}, redraw: () => {}, root: document.body, /** Start without questions before commands. */ bypass: false };
 
   /** h('div.cls', {title: 'x', onclick: fn}, child, 'text', ...) */
   function h(spec, props) {
@@ -24,7 +24,7 @@ window.pb = (function () {
         else el.setAttribute(k, String(v));
       }
     }
-    for (const c of kids.flat(3)) {
+    for (const c of kids.flat(Infinity)) {
       if (c === null || c === undefined || c === false || c === '') continue;
       el.appendChild(c instanceof Node ? c : document.createTextNode(String(c)));
     }
@@ -80,27 +80,44 @@ window.pb = (function () {
   const kv = (label, value) => h('div.kv', h('span.muted', label), h('span.value', value));
   const plural = (n, word) => n + ' ' + word + (n === 1 ? '' : 's');
 
+  /**
+   * The title row of a section with buttons. One order everywhere: text on the left, buttons on the right,
+   * the main one last. In a footer and in a request the button that refuses is alone on the left.
+   */
+  const title = (name, note, ...actions) => h('div.title-row', h('b.cut', { title: name }, name), note ? h('span.muted.cut', { title: note }, note) : null, h('i.grow'), actions);
+  const ends = (refuse, ...actions) => h('div.row.ends', refuse && h('span.refuse', refuse), actions);
+
   const imageName = (n) => (n === 'local' ? 'Standard' : n || 'unknown');
   const mine = (s) => s.sessions.find((x) => x.mine);
-  /** Steps without which no session can start; the host settings are checked by the launcher itself. */
-  const firstRun = (s) => !!s.setup && !s.session && s.setup.some((x) => x.done === false && x.id !== 'host');
 
-  /** One word for the state of the project, with its colour. */
-  function stateOf(s, q) {
-    if (s.problem) return { cls: 'danger', text: s.problem.title };
-    if (s.session) {
-      if (q.win || q.site || (q.install && !q.install.started)) return { cls: 'danger', text: 'Waiting for you' };
-      if (s.commit) return { cls: 'warn', text: 'Commit to review' };
-      const since = s.session.since ? ' since ' + s.session.since : '';
-      if (s.session.mode === 'bypass') return { cls: 'warn', text: 'Bypass' + since };
-      if (s.session.mode === 'shell') return { cls: 'ok', text: 'Shell' + since };
-      return { cls: 'ok', text: 'Running' + since };
-    }
-    if (s.starting) return { cls: 'muted', text: 'Starting…' };
-    if (s.alerts) return { cls: 'danger', text: plural(s.alerts.items.length, 'file') + ' to check' };
-    if (firstRun(s)) return { cls: 'muted', text: 'Setup ' + s.setup.filter((x) => x.done).length + ' of ' + s.setup.length };
-    return { cls: 'muted', text: 'Ready' };
+  function statusLine(s, q) {
+    const st = logic.status(s, q);
+    return h('div.row.status', h('span.' + st.cls, '●'), h('span.cut.' + st.cls, { title: st.text }, st.text), st.needs ? h('span.count', { title: 'Action required' }, String(st.needs)) : null);
   }
+  /** A running session of another project, with what can be done with it. */
+  function otherRow(o) {
+    const risk = o.mode === 'bypass' || o.internet;
+    const text = [o.mode === 'normal' ? o.provider : o.mode, o.internet ? 'all sites open' : '', o.since].filter(Boolean).join(' · ');
+    return h(
+      'div.sess',
+      h('span.dot.' + (risk ? 'danger' : 'ok'), '●'),
+      h(
+        'div.stack.grow',
+        h('div.cut', { title: o.path || o.id }, o.name),
+        h('small' + (risk ? '.danger' : ''), { title: text }, text),
+        h('div.row', button('Stop', 'stopOther', o.agent, 'link quiet'), button('Rename', 'rename', o.agent, 'link quiet'), o.canOpen ? button('Open folder', 'openOther', o.agent, 'link') : null),
+      ),
+    );
+  }
+  /** A row of the queue. */
+  const todoRow = (t, on, click) =>
+    h(
+      'button.item.tall' + (on ? '.on' : ''),
+      { type: 'button', onclick: click, 'data-item': t.id },
+      h('span.dot.' + (t.level < 3 ? 'danger' : t.level === 3 ? 'warn' : 'muted'), '●'),
+      h('span.grow.stack', h('span', t.title), h('small.cut', { title: t.about }, t.about)),
+      t.expires ? h('small.clock', { 'data-end': t.expires }) : null,
+    );
 
   function commandsText(s) {
     if (s.session?.mode === 'bypass') return 'never asks';
@@ -123,56 +140,57 @@ window.pb = (function () {
 
   // ---- Requests of the agent ------------------------------------------------------------
 
-  function requests(q) {
+  /** `id`: only this one. */
+  function requests(q, id) {
     const { win, install, site, busy, failure } = q;
     const out = [];
-    if (win)
+    if (win && (!id || id === 'win'))
       out.push(
         h(
           'section.req',
-          h('b.danger', 'Run this in Windows?'),
+          h('b.danger', 'Windows command'),
           win.reason ? h('p', win.reason) : null,
           h('pre', win.command),
           h('small.muted', 'No network · ', h('span.clock', { 'data-end': win.expires })),
-          h('div.row', button('Allow for this session', 'allowWin', win.id, 'primary'), button('No', 'denyWin', win.id)),
+          ends(button('Deny', 'denyWin', win.id), button('Allow for this session', 'allowWin', win.id, 'primary')),
         ),
       );
-    if (site)
+    if (site && (!id || id === 'site'))
       out.push(
         h(
           'section.req',
-          h('b.danger', 'Open ' + (site.domains.length > 1 ? 'these domains?' : 'this domain?')),
+          h('b.danger', 'Domain access'),
           h('div.what.mono', site.domains.map((d) => h('div', d))),
           site.reason ? h('p', site.reason) : null,
           h('small.muted', 'The agent can also send data there · ', h('span.clock', { 'data-end': site.expires })),
-          h(
-            'div.row',
+          ends(
+            button('Deny', 'siteNo', site.token),
+            button('This project', 'siteAlways', site.token, '', 'Also for the next sessions'),
             button('This session', 'siteSession', site.token, 'primary'),
-            button('Always for this project', 'siteAlways', site.token),
-            button('No', 'siteNo', site.token),
           ),
         ),
       );
+    if (id && id !== 'install') return out;
     if (busy || install?.started) out.push(h('section.req', h('div.row', h('span.spin'), 'Installing packages…')));
     else if (install)
       out.push(
         h(
           'section.req',
-          h('b.danger', 'The agent needs a package'),
+          h('b.danger', 'Package installation'),
           h('div.what.mono', install.packages.join(', ')),
           install.reason ? h('p', install.reason) : null,
-          h('small.muted', 'Only for this session'),
-          h(
-            'div.row',
-            button('Install', 'installPkg', install.token, 'primary'),
-            button('Root shell (internet)', 'pkgShell', install.token),
-            button('No', 'refusePkg', install.token),
-          ),
+          h('small.muted', 'Only for this session · ', h('span.clock', { 'data-end': install.expires })),
+          ends(button('Deny', 'refusePkg', install.token), button('Root shell (internet)', 'pkgShell', install.token), button('Install', 'installPkg', install.token, 'primary')),
         ),
       );
-    if (failure) out.push(h('section.req', h('b.danger', 'Installation failed'), h('pre', failure), h('div.row', button('Root shell (internet)', 'retryShell'))));
+    if (failure) out.push(h('section.req', h('b.danger', 'Installation failed'), h('pre', failure), ends(null, button('Root shell (internet)', 'retryShell'))));
     return out;
   }
+  /** Requests in a space of their own, while the queue is not on screen. */
+  const requestSpace = (q) => {
+    const all = requests(q);
+    return all.length ? [head('Agent requests', String(all.length), 'danger'), all] : null;
+  };
 
   // ---- Test screen ----------------------------------------------------------------------
 
@@ -191,9 +209,11 @@ window.pb = (function () {
     for (const [name, url] of old) if (!urls.has(name)) URL.revokeObjectURL(url);
   }
 
+  const shotName = (n) => n.slice(14, -4);
   function screenBlock() {
-    if (!shots.length) return [];
-    const label = (n) => n.slice(14, -4);
+    const open = live ? h('div.row', button('Live view ↗', 'live', null, 'link')) : null;
+    if (!shots.length) return live ? [head('Test screen'), block(open)] : [];
+    const label = shotName;
     const shot = (f) =>
       h('button.shot', { type: 'button', title: label(f.name), onclick: () => pb.act('frame', f.name) }, h('img', { src: f.src, alt: label(f.name) }));
     const [first, ...rest] = shots;
@@ -202,8 +222,8 @@ window.pb = (function () {
       block(
         shot(first),
         h('div.kv', h('span.cut.mono', { title: label(first.name) }, label(first.name)), h('span.age.muted', { 'data-ts': first.name.slice(0, 13) })),
-        rest.length ? h('div.strip', rest.map(shot)) : null,
-        live ? h('div.row', button('Live view', 'live', null, 'link')) : null,
+        rest.length ? h('div.strip', rest.slice(0, 4).map(shot)) : null,
+        open,
       ),
     ];
   }
@@ -220,20 +240,7 @@ window.pb = (function () {
   }
   setInterval(tick, 1000);
 
-  // ---- Changes, web server, blocked domains ---------------------------------------------
-
-  const LETTER = { added: 'A', changed: 'M', deleted: 'D' };
-  const COLOR = { added: 'ok', changed: 'warn', deleted: 'danger' };
-  const RUNS = 'Tests, a build, an install or CI run code from this file. Read it first.';
-  function changeRow(f, click, on) {
-    return h(
-      'button.item.mono' + (on ? '.on' : ''),
-      { type: 'button', title: f.path, onclick: click, 'data-path': f.path },
-      h('span.mark.' + COLOR[f.kind], LETTER[f.kind]),
-      tail(f.path, 'grow'),
-      f.runs ? h('span.tag.danger', { title: RUNS }, 'runs code') : null,
-    );
-  }
+  // ---- Web server -----------------------------------------------------------------------
 
   function webBlock(s) {
     const w = s.web;
@@ -254,11 +261,11 @@ window.pb = (function () {
               h('span.mono', 'localhost:' + p),
               h(
                 'span.row',
+                w.previewPort === p ? close() : null,
+                gui ? button('Live view ↗', 'openServer', String(p), 'link', 'The browser inside the sandbox, in the Screen page') : null,
                 reachable
                   ? button('Open in browser', 'openBrowser', String(p), 'primary', 'A separate Edge, Chrome or Brave window that can reach only this server')
                   : null,
-                gui ? button('VS Code tab', 'openServer', String(p), 'link', 'The browser inside the sandbox, shown in VS Code') : null,
-                w.previewPort === p ? close() : null,
               ),
             ),
             reachable ? null : h('p.muted', 'Only on localhost in the sandbox. For your browser, ask the agent to use 0.0.0.0.'),
@@ -270,54 +277,18 @@ window.pb = (function () {
     ];
   }
 
-  function blockedBlock(s, max) {
-    const list = s.net?.blocked || [];
-    if (!list.length) return [];
-    return [
-      head('Blocked', plural(list.length, 'domain')),
-      block(
-        limited('blocked', list, max, (b) =>
-          h('div.kv', tail(b.domain, 'mono'), button('Allow', 'allowDomain', b.domain, '', 'Let this project reach ' + b.domain)),
-        ),
-      ),
-    ];
-  }
-
-  /** The commit that the agent proposes. The review itself is a diff in VS Code. */
-  function commitBlock(s) {
-    const c = s.commit;
-    if (!c) return [];
-    const go = (label, action, cls, title) => button(label, action, c.id, cls, title);
-    const review = go(c.opened ? 'Open review' : 'Review', 'reviewOpen', c.opened ? '' : 'primary', 'All files in one diff. The + next to a line adds a note for the agent.');
-    return [
-      head('Commit', plural(c.files, 'file')),
-      h(
-        'div.block.commit',
-        h('b.title', c.title),
-        c.body ? h('p.body.muted', c.body) : null,
-        c.left ? h('small.muted', plural(c.left, 'other change') + ' not in this commit') : null,
-        c.files
-          ? h('div.row', review, go('Commit', 'reviewCommit', c.opened && !c.notes ? 'primary' : ''))
-          : h('p.muted', 'These files have no changes any more.'),
-        h(
-          'div.row',
-          go(c.notes ? 'Send ' + plural(c.notes, 'note') : 'Ask for changes…', 'reviewNotes', c.notes ? 'primary' : 'link'),
-          go('Files…', 'reviewFiles', 'link quiet', 'Choose the files of this commit'),
-          go('Title…', 'reviewTitle', 'link quiet'),
-          go('Dismiss', 'reviewDismiss', 'link quiet'),
-        ),
-      ),
-    ];
-  }
-
-  function menu(items) {
-    return h('details.menu', h('summary', { title: 'More actions', 'aria-label': 'More actions' }, '⋯'), h('div', items));
+  function menu(items, label) {
+    return h('details.menu' + (label ? '.labelled' : ''), h('summary', { title: label ? null : 'More actions', 'aria-label': label ? null : 'More actions' }, label ? label + ' ▾' : '⋯'),
+      // A choice closes the menu.
+      h('div', { onclick: (e) => e.target.closest('button') && e.currentTarget.parentNode.removeAttribute('open') }, items));
   }
   /** Rarer actions of the current state. */
-  function moreMenu(s) {
+  function moreMenu(s, ...extra) {
     const can = (f) => s.features?.includes(f);
     const items = s.session
       ? [
+          // A Windows Terminal window cannot be brought to the front from here.
+          s.terminalIntegrated ? button('Show terminal', 'showTerminal') : null,
           can('attachShell') ? button('Shell', 'shell', null, '', 'A second terminal in this sandbox') : null,
           can('install') ? button('Root shell (internet)', 'rootShell', null, 'warn', 'A terminal as root with open internet, for you. The agent does not get it.') : null,
           s.internetOpen === false ? button('Allow all sites…', 'setInternet', 'open', '', 'Until you switch back or the session ends') : null,
@@ -330,7 +301,7 @@ window.pb = (function () {
             button('Choose a conversation…', 'resume'),
             button(s.tokenStored ? 'Replace key' : 'Store key', 'setToken'),
           ];
-    return menu([...items, button('Rename…', 'rename'), button('Refresh', 'refresh')]);
+    return menu([...items, button('Rename…', 'rename'), button('Refresh', 'refresh'), ...extra]);
   }
 
   // ---- Setup list -----------------------------------------------------------------------
@@ -379,9 +350,68 @@ window.pb = (function () {
     ];
   }
 
+  /** The one main button for the state of the session. */
+  function mainButton(s, quiet) {
+    if (s.starting) return h('button.primary', { type: 'button', disabled: '' }, 'Starting…');
+    if (s.session) return button('■ Stop', 'stop');
+    if (!s.project || logic.setupLeft(s).length) return null;
+    return button('▶ Start session', pb.bypass && s.provider?.asks !== false ? 'startBypass' : 'start', null, quiet ? '' : 'primary', s.provider ? 'Start ' + s.provider.name : '');
+  }
+
+  /** Widths of the columns that the user can drag, by name. The defaults and upper limits are in studio.css. */
+  const MIN = { queue: 240 };
+  pb.saveWidth = () => {};
+  /** 0 is the default width. */
+  function setWidth(name, px, save) {
+    if (!(name in MIN)) return;
+    const w = px > 0 ? Math.round(Math.max(MIN[name], Math.min(px, 2000))) : 0;
+    const css = document.documentElement.style;
+    if (w) css.setProperty('--w-' + name, w + 'px');
+    else css.removeProperty('--w-' + name);
+    if (save) pb.saveWidth(name, w);
+  }
+  /** The left border of the column that it is in: drag it, or use the arrow keys. A double click resets it. */
+  function grip(name, label) {
+    const column = () => g.parentElement.getBoundingClientRect();
+    let grabbed = 0, moved = false;
+    const g = h('div.grip', {
+      role: 'separator', tabindex: '0', 'aria-orientation': 'vertical', 'aria-label': label, title: 'Drag to resize, double-click to reset',
+      ondblclick: () => setWidth(name, 0, true),
+      onkeydown: (e) => {
+        const d = { ArrowLeft: 20, ArrowRight: -20 }[e.key];
+        if (!d) return;
+        e.preventDefault();
+        setWidth(name, column().width + d, true);
+      },
+      onpointerdown: (e) => {
+        if (e.button) return;
+        e.preventDefault();
+        g.focus();
+        g.setPointerCapture(e.pointerId);
+        g.classList.add('on');
+        grabbed = e.clientX - column().left;
+        moved = false;
+      },
+      onpointermove: (e) => {
+        if (!g.hasPointerCapture(e.pointerId)) return;
+        moved = true;
+        setWidth(name, Math.max(1, column().right - e.clientX + grabbed));
+      },
+      onlostpointercapture: () => {
+        g.classList.remove('on');
+        // What is stored is the width on screen, not one beyond the limit.
+        if (moved) setWidth(name, column().width, true);
+      },
+    });
+    return g;
+  }
+  /** A redraw would take the border out of the hand. */
+  const dragging = () => !!document.querySelector('.grip.on');
+
   return Object.assign(pb, {
-    h, button, picker, limited, head, block, tail, kv, plural, imageName, mine, firstRun, stateOf,
-    commandsText, summary, requests, frames, screenBlock, tick, changeRow, webBlock, blockedBlock, commitBlock,
-    menu, moreMenu, STEPS, currentStep, stepList, stepDetail, stepAction, RUNS,
+    setWidth, grip, dragging,
+    h, button, picker, limited, head, block, tail, kv, plural, imageName, mine, title, ends, statusLine, todoRow, otherRow, mainButton,
+    commandsText, summary, requests, requestSpace, frames, screens: () => ({ live, shots }), shotName, screenBlock, tick, webBlock,
+    menu, moreMenu, STEPS, currentStep, stepList, stepDetail, stepAction,
   });
 })();

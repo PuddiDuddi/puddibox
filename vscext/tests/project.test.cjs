@@ -36,6 +36,7 @@ const vscode = {
   },
   window: {
     activeTextEditor: undefined,
+    createTreeView: () => ({ visible: false, onDidChangeVisibility: () => ({ dispose() {} }), dispose() {} }),
     createStatusBarItem: () => ({ show() {}, hide() {}, dispose() {} }),
     showErrorMessage: (m) => errors.push(m),
     createWebviewPanel: () => ({

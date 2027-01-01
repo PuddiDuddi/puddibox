@@ -2,7 +2,7 @@
   "name": "puddibox",
   "displayName": "puddibox",
   "description": "AI coding agents in isolated containers: sessions in a dock, subscription usage in the status bar",
-  "version": "0.17.0",
+  "version": "0.22.0",
   "publisher": "local",
   "license": "MIT",
   "repository": {
@@ -136,7 +136,7 @@
       },
       {
         "command": "puddibox.images",
-        "title": "Open the puddibox page: now, network, image and settings",
+        "title": "Open the puddibox page: queue, network, image and settings",
         "category": "puddibox"
       },
       {
@@ -233,6 +233,13 @@
       }
     },
     "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "puddibox-open",
+          "title": "puddibox",
+          "icon": "media/puddibox.svg"
+        }
+      ],
       "secondarySidebar": [
         {
           "id": "puddibox",
@@ -242,6 +249,12 @@
       ]
     },
     "views": {
+      "puddibox-open": [
+        {
+          "id": "puddibox.open",
+          "name": "puddibox"
+        }
+      ],
       "puddibox": [
         {
           "type": "webview",
@@ -250,6 +263,12 @@
         }
       ]
     },
+    "viewsWelcome": [
+      {
+        "view": "puddibox.open",
+        "contents": "[Open puddibox](command:puddibox.images?%5B%22open%22%5D)"
+      }
+    ],
     "menus": {
       "view/title": [
         {

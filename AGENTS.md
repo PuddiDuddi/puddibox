@@ -19,9 +19,9 @@ Parts:
 | Agent image | `agent/` | Debian, agents, start checks (`entrypoint.sh`, `check-egress.sh`), helper commands |
 | Extra images | `agent/images/<name>/Dockerfile` | tools for some projects; built between the base and final stage |
 | Agents | `agent/providers/<id>.json` + `<id>.sh` | API host, allowed paths, key formats, install and start |
-| Egress proxy | `proxy/` | Squid; HTTPS to the domains of the allowlist only |
+| Egress proxy | `proxy/` | Squid; HTTPS to the domains of the allowlist only. Logs the bytes sent to each host, when a connection ends |
 | API proxy | `api-proxy/api_proxy.py` | holds the real key, forwards only the model paths, blocks provider web tools, logs each request without its text |
-| VS Code extension | `vscext/` | side bar, the puddibox page (Now, Network, Image, Settings with Windows tools), status bar |
+| VS Code extension | `vscext/` | side bar (with its own settings), the puddibox page (Session, Changes, Screen, Network, Image, Settings with Windows tools; the Queue on the right), status bar |
 
 ## How a session works
 
@@ -37,8 +37,11 @@ Parts:
    The agent gets a placeholder and the address of the proxy.
 2. The agent container starts as root, verifies the sandbox, then drops to user `claude` (UID 1000) with no
    capabilities and `no_new_privs`. If one check fails, the session does not start.
-3. When the session ends, the containers and the network are removed, and the launcher reports new or changed files
-   that Windows runs or trusts.
+3. When the session ends, the containers and the network are removed (`lib/cleanup.ps1` removes the proxies if the launcher was killed), and the launcher reports new or changed files
+   that Windows runs or trusts. Files that are exactly as in the last commit are left out: the agent cannot write `.git`,
+   so the user committed them. With `-GitWritable`, or if git fails, everything is reported. The extension passes
+   `-BriefCheck`: then the launcher prints only the number of findings, and the Queue shows them. The full list is still
+   printed with `-GitWritable`, if git fails, and for a session that was killed.
 
 ## Security rules (do not weaken these)
 
@@ -118,6 +121,7 @@ claude-box.ps1 -GitWritable                  # risky: the agent can write .git
 Build-ClaudeSandbox.ps1                      # new agent versions, the rest from the cache
 Build-ClaudeSandbox.ps1 -Update              # new versions of everything
 Build-ClaudeSandbox.ps1 -Images web          # also build this extra image
+Build-ClaudeSandbox.ps1 -CleanCache          # empty the build cache and shrink storage.vhdx; each build already limits the cache to 10 GB
 Build-ClaudeSandbox.ps1 -Agents claude=2.1.352,codex
 ```
 
@@ -130,9 +134,9 @@ Do not run two builds at the same time.
   `ask-commit --title "<one line>" --body "<what and why>" [<file or folder>...]`. The user reviews it as a diff in VS Code.
   The command prints the answer: committed, or notes to work on. `ask-commit --wait` waits again.
 - Only allowed domains work. If one is missing: `ask-domain --reason "<why>" <host name>...`. It waits for the user, up to 4 minutes.
-  The user opens it for the session or for the project. Exact host names only; the user adds a `.suffix` in the **Network** tab.
+  The user opens it for the session or for the project. Exact host names only; the user adds a `.suffix` on the **Network** page.
 - A Debian package is missing: `ask-install --reason "<why>" <package>`. It waits for the user, up to 4 minutes.
-  The package is gone after the session. A language belongs in an image (the **Image** tab).
+  The package is gone after the session. A language belongs in an image (the **Image** page).
 - GUI tests: `gui-run <command>` starts it on a virtual X11 display, `gui-shot [label]` takes a screenshot, `xdotool`
   clicks and types. Browsers and Electron need `--no-sandbox`.
 - Web search of your API provider is off unless the user allowed web tools for the project (`-SetWebTools on`).
@@ -183,6 +187,9 @@ npm run package      # makes the .vsix
 - `node tests/webviews.cjs` (in `vscext`) writes test pages to `tests/*.tmp.html`. Open them in a browser: the title is
   `PASS`, or the page shows an error.
 - Tests of the API proxy, `ask-commit` and the agent definitions: `python3 -m unittest discover -s tests` in the repository root.
+- Test of shrinking the disk file: `tests\disk.ps1`, in Windows Sandbox only (`winrun`), because it needs administrator rights.
+- Test of the cleanup after a killed launcher: `tests\cleanup.ps1`, with a stand-in for wslc.
+- Test of the check after a session: `powershell -NoProfile -ExecutionPolicy Bypass -File tests\review.ps1` (needs git).
 - PowerShell files must work in Windows PowerShell 5.1. Variable names there ignore case.
 - Features must fit any language and GUI toolkit, not one stack.
 - **New agent:** add `<id>.json` and `<id>.sh` in `agent/providers`. The agent must accept its own API base URL. Its variables go in

@@ -1,10 +1,10 @@
-// puddibox side bar: what you act on now. While the puddibox page is on screen it is only the list
-// of sessions, so nothing is shown twice. Parts come from shared.js.
+// puddibox side bar: the most urgent item with its buttons, then the rest of the queue. While the puddibox
+// page is on screen it is the list of sessions, so nothing is shown twice. Parts come from shared.js.
 (function () {
   'use strict';
   const vscode = acquireVsCodeApi();
   const root = document.getElementById('root');
-  const { h, button, limited, head, block, tail, plural } = pb;
+  const { h, button, limited, head, block, plural, title, ends } = pb;
   const act = (action, arg) => vscode.postMessage({ type: 'action', action: action, arg: arg });
   pb.act = act;
   pb.root = root;
@@ -12,108 +12,74 @@
   let state;
   let questions = {};
   let chosenStep;
+  /** The settings are open in the side bar; prefs: what src/settings.ts sent. */
+  let inSettings = false;
+  let prefs;
 
-  const look = (path) => act('look', path);
-  const toPage = (label, action) => block(h('div.row', button(label + ' ↗', action, null, 'link')));
+  function showSettings(on) {
+    inSettings = on;
+    prefs = undefined;
+    pbSettings.send(on ? 'load' : 'close');
+    render();
+    root.querySelector('.sb').scrollTop = 0;
+    root.querySelector('.brand button:last-child').focus();
+  }
+  pbSettings.send = (kind, arg) => vscode.postMessage({ type: 'settings', kind: kind, arg: arg });
 
   function brand() {
-    return h('header.brand', h('span.cut', '⬡ puddibox'), button('⚙', 'settings', null, 'link', 'Settings'));
+    const page = state.wide ? null : button('Maximize ↗', 'setup', null, 'link quiet', 'Open the puddibox page');
+    return inSettings
+      ? h('header.brand', h('span.cut', 'Settings'), h('i.grow'), button('Close', () => showSettings(false), null, 'link'))
+      : h('header.brand', h('span.cut', '⬡ puddibox'), h('i.grow'), page, button('⚙', () => showSettings(true), null, 'link', 'Settings'));
   }
+
+  const settings = () =>
+    h(
+      'div.sb',
+      // A request of the agent runs out, so it stays in view.
+      pb.requestSpace(questions),
+      pbSettings.thisProject(state, questions.denied),
+      state.windowsSandbox?.available ? title('Windows tools', '', button('Open ↗', 'winTools', null, 'link', 'Opens the puddibox page')) : null,
+      pbSettings.allProjects(prefs),
+    );
 
   const others = () => state.sessions.filter((o) => !o.mine);
-  const otherText = (o) => [o.mode === 'normal' ? o.provider : o.mode, o.internet ? 'internet open' : '', o.since].filter(Boolean).join(' · ');
-
-  /** A running session of another project, with what can be done with it. */
-  function otherRow(o) {
-    const risk = o.mode === 'bypass' || o.internet;
-    return h(
-      'div.sess',
-      h('span.dot.' + (risk ? 'danger' : 'ok'), '●'),
-      h(
-        'div.stack.grow',
-        h('div.cut', { title: o.path || o.id }, o.name),
-        h('small' + (risk ? '.danger' : ''), { title: otherText(o) }, otherText(o)),
-        h(
-          'div.row',
-          o.canOpen ? button('Open folder', 'openOther', o.agent, 'link') : null,
-          button('Rename', 'rename', o.agent, 'link quiet'),
-          button('Stop', 'stopOther', o.agent, 'link quiet'),
-        ),
-      ),
-    );
-  }
+  const elsewhere = (max) => (others().length ? [title('Other projects', plural(others().length, 'session')), limited('others', others(), max, pb.otherRow)] : null);
 
   function sessionList() {
-    const st = pb.stateOf(state, questions);
-    const rest = others();
     return h(
       'div.sb',
-      state.project ? h('div.cap', 'THIS PROJECT') : null,
       state.project
-        ? h(
-            'div.sess.on',
-            h('span.dot.' + st.cls, '●'),
-            h(
-              'div.stack.grow',
-              h('div.cut', { title: state.project.path }, state.project.name),
-              h('small.' + st.cls, st.text),
-              h('div.row', button('Rename', 'rename', null, 'link quiet')),
-            ),
-          )
+        ? [title('This project', '', button('Rename', 'rename', null, 'link quiet')), h('div.block', h('b.cut', { title: state.project.path }, state.project.name), h('div.own', pb.statusLine(state, questions), state.session ? pb.mainButton(state) : null))]
         : null,
-      rest.length ? h('div.cap', 'ELSEWHERE') : null,
-      limited('others', rest, 6, otherRow),
+      elsewhere(6),
     );
   }
 
-  function alerts() {
-    const a = state.alerts;
-    if (!a) return [];
-    return [
-      head('Check these', String(a.items.length), 'danger'),
-      h('p.lead.muted', 'Windows could run these files without you reading them. ' + a.when + (a.kind === 'leftover' ? ' · leftover' : '')),
-      limited('alerts', a.items, 4, (it) =>
-        h(
-          'div.block.alert-item',
-          tail((it.change === 'added' ? 'new ' : 'changed ') + it.path + (it.entry === 'missing' ? ' (gone)' : ''), 'mono'),
-          h('span.muted.reason', it.reason),
-          h(
-            'div.row',
-            button('Look ↗', () => look(it.path)),
-            it.canDelete ? button('Delete', 'alertDelete', it.path, 'red') : null,
-            button('Keep', 'alertOk', it.path, 'link quiet', 'I checked it; hide this alert'),
-          ),
-        ),
-      ),
-    ];
-  }
-
-  function changes() {
-    const c = state.changes;
-    if (!c || !c.total) return [];
-    return [
-      head('Changes', plural(c.total, 'file')),
-      c.files.slice(0, 5).map((f) => pb.changeRow(f, () => look(f.path))),
-      h(
-        'div.block.after',
-        h(
-          'div.row',
-          button('Review ' + plural(c.total, 'change') + ' ↗', () => look(), null, state.commit ? '' : 'primary'),
-          button('Commit…', 'openScm', null, 'link', 'Open Source Control'),
-        ),
-      ),
-    ];
+  const open = (id) => () => act('openItem', id);
+  const ACTIONS = {
+    launcher: () => button('VS Code settings', 'openSettings', null, 'primary'),
+    internet: () => button('Back to allowlist', 'setInternet', 'allowlist', 'primary', 'Ends all open connections of the sandbox'),
+    images: () => button('Build images', 'rebuildImages', null, 'primary'),
+    review: () => button('Review ↗', open('review'), null, 'primary'),
+    left: () => button('Review ↗', open('left'), null, 'primary'),
+  };
+  /** The first item, with all that is needed to decide it. */
+  function card(t) {
+    if (['win', 'site', 'install'].includes(t.id)) return pb.requests(questions, t.id);
+    if (t.id === 'setup') return setup();
+    return h('section.req' + (t.level === 3 ? '.calm' : ''), h('b' + (t.level === 2 ? '.danger' : ''), t.title), h('p', t.about), ends(null, ACTIONS[t.id]?.()));
   }
 
   function setup() {
     const step = pb.currentStep(state, chosenStep);
     return [
-      head('Setup', state.setup.filter((x) => x.done).length + ' of ' + state.setup.length),
+      title('Setup', state.setup.filter((x) => x.done).length + ' of ' + state.setup.length),
       pb.stepList(state, chosenStep, (id) => {
         chosenStep = id;
         render();
       }),
-      h('div.block.after', h('div.row', pb.stepAction(step), button('What is this? ↗', 'setup', null, 'link'))),
+      h('div.block.after', ends(button('Details ↗', open('setup'), null, 'link'), pb.stepAction(step))),
     ];
   }
 
@@ -123,81 +89,43 @@
     const last = s.lastSession;
     return [
       h(
-        'div.block.start',
-        s.starting
-          ? h('button.primary', { type: 'button', disabled: '' }, 'Starting…')
-          : button('▶ Start session', 'start', null, 'primary', s.provider ? 'Start ' + s.provider.name : ''),
+        'div.block.after',
         h('div.muted', pb.summary(s)),
-        !s.tokenStored ? h('div.row', h('span.warn', 'No key stored.'), button('Store key', 'setToken', null, 'link')) : null,
-        s.provider && !s.provider.inImage ? h('div.row', h('span.warn', s.provider.name + ' is not in this image.'), button('Rebuild', 'rebuildImages', null, 'link')) : null,
-        img?.built === false ? h('div.row', h('span.warn', 'This image is not built.'), button('Build', 'rebuildImages', null, 'link')) : null,
+        s.provider && !s.provider.inImage ? h('div.kv', h('span.warn', s.provider.name + ' is not in this image.'), button('Rebuild', 'rebuildImages', null, 'link')) : null,
+        img?.built === false && s.images?.state !== 'missing' ? h('div.kv', h('span.warn', 'This image is not built.'), button('Build', 'rebuildImages', null, 'link')) : null,
       ),
-      last && !s.starting
-        ? [
-            head('Last session'),
-            block(
-              h(
-                'div.kv',
-                h('span.muted', last.when + (last.leftover ? ' · leftover' : '')),
-                button('Continue', 'continue', null, 'link', 'Continue the last conversation'),
-              ),
-              h('div.row', button('Choose a conversation…', 'resume', null, 'link quiet')),
-            ),
-          ]
-        : null,
-      s.updateDue ? [head('Images'), block(h('div.kv', h('span.muted', s.updateDue), button('Update all', 'updateImages', null, '', 'New versions of everything in all images. Takes a few minutes.')))] : null,
+      last && !s.starting ? [title('Last session', last.when), block(ends(null, button('Choose a conversation…', 'resume', null, 'link quiet'), button('Continue', 'continue', null, '', 'Continue the last conversation')))] : null,
     ];
   }
 
   function running() {
-    const s = state;
-    const w = s.windowsSandbox;
+    const w = state.windowsSandbox;
     return [
-      pb.blockedBlock(s, 3),
-      pb.webBlock(s),
       pb.screenBlock(),
-      head('Network', s.internetOpen ? 'all sites' : plural(s.domains.length, 'domain')),
-      toPage('Network settings', 'network'),
-      w && w.sessionMode && w.sessionMode !== 'None'
-        ? [head('Windows Sandbox', w.running ? 'running' : 'waiting'), w.hasLog ? block(h('div.row', button('Log', 'openWsbLog', null, 'link'))) : null]
-        : null,
+      pb.webBlock(state),
+      w && w.sessionMode && w.sessionMode !== 'None' ? title('Windows Sandbox', w.running ? 'running' : 'waiting', w.hasLog ? button('Log', 'openWsbLog', null, 'link') : null) : null,
+      questions.denied ? title('Windows commands', 'denied', button('Allow', 'allowAgain')) : null,
     ];
   }
 
-  function banners() {
+  function problem() {
+    const p = state.problem;
+    return h('section.req', h('b.danger', p.title), h('p.mono', p.detail), ends(p.settings ? button('VS Code settings', 'openSettings') : null, button('Retry', 'refresh', null, 'primary')));
+  }
+
+  function queue() {
     const s = state;
-    const out = [];
-    if (s.problem)
-      out.push(
-        h(
-          'section.req',
-          h('b.danger', s.problem.title),
-          h('p.mono', s.problem.detail),
-          h('div.row', button('Retry', 'refresh', null, 'primary'), s.problem.settings ? button('Settings', 'openSettings') : null),
-        ),
-      );
-    if (s.launcherInProject)
-      out.push(
-        h(
-          'section.req',
-          h('b.danger', 'Launcher inside a project'),
-          h('p', 'The launcher is inside ' + s.launcherInProject + '. The agent can change it. Move it out, or check puddibox.launcherPath.'),
-          h('div.row', button('Settings', 'openSettings')),
-        ),
-      );
-    if (s.project && s.images?.state === 'missing' && !pb.firstRun(s))
-      out.push(h('section.req', h('b.danger', 'Images missing'), h('p', 'A session cannot start without them.'), h('div.row', button('Build images', 'rebuildImages', null, 'primary'))));
-    if (s.internetOpen)
-      out.push(
-        h(
-          'section.req',
-          h('b.danger', 'All public sites are open'),
-          h('p', 'A malicious page could make the agent send your code out. New sessions start with the allowlist again.'),
-          h('div.row', button('Back to allowlist', 'setInternet', 'allowlist', '', 'Ends all open connections of the sandbox')),
-        ),
-      );
-    out.push(...pb.requests(questions));
-    return out;
+    if (s.problem || !s.project) return h('div.sb', s.problem ? problem() : null, elsewhere(6));
+    const all = logic.todo(s, questions), needs = logic.urgent(all), rest = all.filter((t) => t.level === 4);
+    const row = (t) => pb.todoRow(t, false, open(t.id));
+    return h(
+      'div.sb',
+      needs.length ? card(needs[0]) : null,
+      needs.length > 1 ? [title('Next', String(needs.length - 1)), needs.slice(1).map(row)] : null,
+      rest.length ? [title('Low priority', String(rest.length)), rest.map(row)] : null,
+      s.session ? running() : logic.setupLeft(s).length ? null : idle(),
+      elsewhere(2),
+    );
   }
 
   function render() {
@@ -208,43 +136,14 @@
     const scroll = root.querySelector('.sb')?.scrollTop || 0;
     const menuOpen = !!root.querySelector('.menu[open]');
     const kids = [brand()];
-    if (s.wide) kids.push(sessionList());
+    if (inSettings) kids.push(settings());
+    else if (s.wide) kids.push(sessionList());
     else {
-      const st = pb.stateOf(s, questions);
-      if (s.project)
-        kids.push(h('div.state', h('h1.cut', { title: s.project.path }, s.project.name), h('span.' + st.cls, st.text)));
-      if (s.project)
-        kids.push(
-          h(
-            'div.bar',
-            // A Windows Terminal window cannot be brought to the front from here.
-            s.session && s.terminalIntegrated ? button('Show terminal', 'showTerminal', null, 'link') : null,
-            h('i.grow'),
-            pb.moreMenu(s),
-            s.session ? button('■ Stop', 'stop') : null,
-          ),
-        );
-      const first = pb.firstRun(s);
-      kids.push(
-        h(
-          'div.sb',
-          banners(),
-          s.project
-            ? [
-                alerts(),
-                first ? setup() : !s.session ? idle() : null,
-                pb.commitBlock(s),
-                changes(),
-                s.session ? running() : null,
-                questions.denied ? block(h('div.row', button('Allow Windows commands after all', 'allowAgain'))) : null,
-                !first && !s.session ? toPage('All sessions and options', 'setup') : null,
-                first && s.alerts ? idle() : null,
-              ]
-            : null,
-        ),
-      );
-      const rest = others();
-      if (rest.length) kids[kids.length - 1].append(h('div.else', h('div.cap', 'ALSO RUNNING'), limited('others', rest, 2, otherRow)));
+      if (s.project) {
+        const needs = logic.urgent(logic.todo(s, questions)).length;
+        kids.push(h('div.state', h('h1.cut', { title: s.project.path }, s.project.name), h('div.row.line', pb.statusLine(s, questions), h('i.grow'), pb.moreMenu(s), pb.mainButton(s, needs > 0))));
+      }
+      kids.push(queue());
     }
     if (s.version) kids.push(h('footer.version', 'puddibox ' + s.version));
     root.replaceChildren(...kids);
@@ -286,6 +185,9 @@
     } else if (m?.type === 'questions') {
       questions = m.state;
       render();
+    } else if (m?.type === 'settings') {
+      prefs = m;
+      if (inSettings) render();
     } else if (m?.type === 'state' && m.state && typeof m.state === 'object') {
       next = m.state;
       const el = document.activeElement;

@@ -7,7 +7,7 @@ import { DEFAULT_HOME, dataDir, isLocalFolder, writeSettings } from './home';
 import { currentProjectPath, getProjectStatus, launcherPath } from './launcher';
 import { setProvider } from './provider';
 import { SessionWatcher } from './types';
-import { runWslc } from './wslc';
+import { vhdSize, wslcFile } from './disk';
 import { storagePathOf, withStoragePath } from './wslcStorage';
 
 // The Settings page of the full tab.
@@ -19,23 +19,6 @@ const OPTIONS: Record<string, readonly (string | boolean)[]> = {
   'usage.enabled': [true, false],
 };
 const PARTS = ['state', 'allowlist', 'wintools'];
-
-async function wslcFile(): Promise<string | undefined> {
-  const r = await runWslc(['info']);
-  const f = /^\s*Settings file:\s*(.+?)\s*$/m.exec(r.stdout)?.[1];
-  return f && path.isAbsolute(f) ? f : undefined;
-}
-
-function vhdSize(base: string): number {
-  const dir = path.join(base, 'wslc', 'sessions');
-  let n = 0;
-  try {
-    for (const s of fs.readdirSync(dir)) {
-      try { n += fs.statSync(path.join(dir, s, 'storage.vhdx')).size; } catch { /* no disk in this one */ }
-    }
-  } catch { /* nothing there yet */ }
-  return n;
-}
 
 export function settingsPage(ctx: vscode.ExtensionContext, post: (m: object) => void, watcher: SessionWatcher) {
   const cfg = () => vscode.workspace.getConfiguration('puddibox');
