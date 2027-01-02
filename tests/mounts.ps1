@@ -169,7 +169,7 @@ try {
         if ($line -match '^image list') { return "claude-sandbox local`nclaude-egress-proxy local`nclaude-api-proxy local" }
         if ($line -match '^exec ') { $global:LASTEXITCODE = 1; return }
         if ($line -match '^container inspect') { if (-not $global:containerUp) { $global:LASTEXITCODE = 1 }; return }
-        if ($line -match '^container logs') { return 'Accepting HTTP Socket connections' }
+        if ($line -match '^container logs') { return "Accepting HTTP Socket connections`napi-proxy: listening on :8080, web tools blocked" }
         if ($line -match '^volume (rm|inspect) (.+)$') {
             $there = $global:volumesKept -contains $Matches[2]
             if (($Matches[1] -eq 'rm') -eq $there) { $global:LASTEXITCODE = 1 }
@@ -220,6 +220,26 @@ try {
     $last = (Get-BoxStatus | ConvertFrom-Json)
     Assert-Same 'status: the volumes' $last.volumes.isolated.Count '10'
     Assert-Match 'the saved report' ($last.lastReview.changes | Where-Object { $_.path -eq 'out' } | ForEach-Object { $_.change }) 'added'
+
+    # What lies under a mount cannot be replaced during a session, or the mount would be lost. Writing to it works.
+    $global:held = [ordered]@{}
+    $global:agentRuns = {
+        foreach ($f in '.git', '.vscode', '.claude', '.husky', 'tools', 'inner/.git', 'tree/.git', 'shared.gitconfig', 'node_modules', '.env', 'web app/.env', 'web app') {
+            $from = Join-Path $Project $f
+            try { if (Test-Path -LiteralPath $from -PathType Container) { [IO.Directory]::Move($from, "$from.moved") } else { [IO.File]::Move($from, "$from.moved") }; $global:held[$f] = 'moved' } catch { $global:held[$f] = 'held' }
+        }
+        [IO.File]::WriteAllText("$temp\new.env", 'S=2')
+        try { [IO.File]::Replace("$temp\new.env", (Join-Path $Project '.env'), [NullString]::Value); $global:held['replace'] = 'replaced' } catch { $global:held['replace'] = 'held' }
+        try { [IO.File]::WriteAllText((Join-Path $Project '.env'), 'S=3'); Write-Text 'node_modules/own.js'; $global:held['write'] = 'works' } catch { $global:held['write'] = "$_" }
+    }
+    $null = Invoke-Box -Shell
+    foreach ($f in @($global:held.Keys)) { Assert-Same "under a mount: $f" $global:held[$f] $(if ($f -eq 'write') { 'works' } else { 'held' }) }
+    Assert-Same 'under a mount: all were tried' $global:held.Count '14'
+    [IO.File]::Move((Join-Path $Project '.env'), (Join-Path $Project '.env.moved')); [IO.File]::Move((Join-Path $Project '.env.moved'), (Join-Path $Project '.env'))
+    Write-Host 'ok    under a mount: free again after the session'
+    $busy = [IO.File]::Open((Join-Path $Project '.env'), 'Open', 'Read', 'None')
+    try { Assert-Throws 'a file that another program keeps for itself: no start' { Invoke-Box -Shell } "'\.env' cannot be protected" } finally { $busy.Dispose() }
+    Assert-Same 'no start: no container ran' @($global:calls | Where-Object { $_[0] -eq 'run' }).Count '0'
 
     # A killed session: the snapshot stays, and the next start reports.
     $global:agentRuns = { Write-Text 'out/new.js' 'second'; Copy-Item (Join-Path $state "$($last.id).review.json") "$temp\r.json"; Copy-Item (Join-Path $state "$($last.id).ignored.bin") "$temp\i.bin" }

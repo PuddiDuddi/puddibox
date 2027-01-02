@@ -1,13 +1,14 @@
-# Removes the proxies of a session when its launcher cannot do it: a closed terminal window kills the
-# launcher without "finally", and the API proxy would go on holding the key.
+# Ends a session when its launcher cannot do it: a closed terminal window kills the launcher without "finally".
+# wslc does not stop a container when its window closes, so the agent would work on without anyone who sees it,
+# and the API proxy would go on holding the key.
 
-# Starts a hidden process that outlives the launcher. It waits for the launcher and the agent to end and
-# then removes the containers by id, never those of a newer session. It never stops a running agent.
+# Starts a hidden process that outlives the launcher. It waits for the launcher to end. Then it stops the agent with the
+# label of this session, and removes the proxies by id: never the containers of a newer session.
 # After a normal end they are gone already; then it only tries again what the launcher could not remove.
-function Start-ProxyGuard([int]$LauncherId, [string]$AgentName, [string[]]$ContainerIds, [int]$PollMs = 3000) {
+function Start-ProxyGuard([int]$LauncherId, [string]$SessionId, [string[]]$ContainerIds, [int]$PollMs = 3000) {
     $ids = @($ContainerIds | ForEach-Object { "$_".Trim() } | Where-Object { $_ -match '^[0-9a-f]{12,64}$' })
     if (-not $ids.Count) { return }
-    if ($AgentName -notmatch '^[A-Za-z0-9_.-]+$') { throw "Unexpected container name: $AgentName" }
+    if ($SessionId -notmatch '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$') { throw "Unexpected session id: $SessionId" }
     $script = @'
 $ErrorActionPreference = 'Continue'
 $ids = 'IDS' -split ','
@@ -21,8 +22,10 @@ $failed = 0
 while ($failed -lt 20) {
     $all = Get-Running
     if ($null -eq $all) { $failed++ }
-    elseif (-not @($all | Where-Object { $_.Names -ceq 'AGENT' -and $_.State -eq 'running' }).Count) {
-        $left = @($ids | Where-Object { $id = $_; @($all | Where-Object { "$($_.ID)".StartsWith($id) }).Count })
+    else {
+        # The agent first: without its proxies it would only fail.
+        $left = @($all | Where-Object { "$($_.Labels)".Contains('puddibox.session=SESSION') } | ForEach-Object { $_.ID })
+        $left += @($ids | Where-Object { $id = $_; @($all | Where-Object { "$($_.ID)".StartsWith($id) }).Count })
         if (-not $left.Count) { exit 0 }
         $failed++
         foreach ($id in $left) {
@@ -33,7 +36,7 @@ while ($failed -lt 20) {
     Start-Sleep -Milliseconds POLL
 }
 exit 1
-'@.Replace('IDS', $ids -join ',').Replace('LAUNCHER', "$LauncherId").Replace('AGENT', $AgentName).Replace('POLL', "$PollMs")
+'@.Replace('IDS', $ids -join ',').Replace('LAUNCHER', "$LauncherId").Replace('SESSION', $SessionId).Replace('POLL', "$PollMs")
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($script))
     Start-Process powershell.exe -WindowStyle Hidden -PassThru -ArgumentList '-NoProfile', '-NonInteractive', '-EncodedCommand', $encoded
 }

@@ -1159,8 +1159,12 @@ Write-Timing 'snapshot'
 
 $exitCode = 1
 $WsbBroker = $null
+$MountLocks = $null
+# The cleanup process finds the agent of this session by it, and never that of a newer one.
+$SessionId = [guid]::NewGuid().ToString()
 try {
     Write-Host "Sandbox for $Project (image $Image)"
+    $MountLocks = Lock-MountPoints $Project ($mountDirs + @(if ($gitReadOnly) { '.git' }) + $ReadOnlyFolders + $ReadOnlyFiles + $IsolatedFolders + $HiddenEnv)
     wslc network create --internal $NetName | Out-Null; Assert-Wslc "network create"
     Write-Timing 'network create'
 
@@ -1189,7 +1193,7 @@ try {
         Write-Timing 'api proxy run'
     }
     # Without it the session still works, and this launcher cleans up as before.
-    try { $null = Start-ProxyGuard $PID $AgentName $proxyIds }
+    try { $null = Start-ProxyGuard $PID $SessionId $proxyIds }
     catch { Write-Warning "The cleanup process did not start: $_. Close this window only after the session ended." }
 
     wslc network connect $NetName $ProxyName; Assert-Wslc "proxy network connect"
@@ -1216,7 +1220,7 @@ try {
     $runArgs = @(
         '--rm', '-it',
         '--name', $AgentName,
-        '--label', "puddibox.id=$Id", '--label', 'puddibox.role=agent',
+        '--label', "puddibox.id=$Id", '--label', 'puddibox.role=agent', '--label', "puddibox.session=$SessionId",
         '--label', "puddibox.mode=$LabelMode", '--label', "puddibox.auth=$LabelAuth", '--label', "puddibox.provider=$($Agent.id)",
         '--label', "puddibox.wsb=$WindowsSandbox", '--label', "puddibox.wsbask=$(if ($WsbCfg -and $WindowsSandboxAsk) { '1' } else { '0' })", '--label', "puddibox.image=$LabelImage",
         '--network', $NetName,
@@ -1345,6 +1349,9 @@ finally {
     $ErrorActionPreference = 'Continue'
     # Broker first: it stops the sandbox this launcher started and removes the lock.
     if ($WsbBroker) { Stop-WsbBroker $WsbBroker }
+    # Gone already after a normal end. If only the connection to it broke, it must not work on behind the check.
+    Remove-WslcContainer $AgentName
+    Unlock-MountPoints $MountLocks
     Remove-WslcContainer $ProxyName
     Remove-WslcContainer $ApiName
     Remove-WslcContainer $PreviewName

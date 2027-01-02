@@ -87,6 +87,13 @@ public static class PuddiboxFiles {
         } finally { FindClose(find); }
         return list.ToArray();
     }
+    /// Opens a file, a folder or a link so that Windows refuses to delete, rename or replace it until the handle is closed.
+    /// Reading and writing it stay possible. Only an access that counts as reading makes Windows compare the share modes.
+    public static SafeFileHandle Hold(string path) {
+        var h = CreateFileW(LongPath(path), 1, 3, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero);
+        if (h.IsInvalid) throw new IOException("Windows error " + Marshal.GetLastWin32Error());
+        return h;
+    }
     static FileStream OpenRead(string path) {
         var h = CreateFileW(LongPath(path), 0x80000000, 7, IntPtr.Zero, 3, 0, IntPtr.Zero);
         if (h.IsInvalid) throw new IOException("the file cannot be read");

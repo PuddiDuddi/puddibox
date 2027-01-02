@@ -37,7 +37,7 @@ Parts:
    The agent gets a placeholder and the address of the proxy.
 2. The agent container starts as root, verifies the sandbox, then drops to user `claude` (UID 1000) with no
    capabilities and `no_new_privs`. If one check fails, the session does not start.
-3. When the session ends, the containers and the network are removed (`lib/cleanup.ps1` removes the proxies if the launcher was killed), and the launcher reports new or changed files
+3. When the session ends, the containers and the network are removed (if the launcher was killed, for example by closing its window, `lib/cleanup.ps1` stops the agent and removes the proxies), and the launcher reports new or changed files
    that Windows runs or trusts. Files that are exactly as in the last commit are left out: the agent cannot write `.git`,
    so the user committed them. With `-GitWritable`, or if git fails, everything is reported. The extension passes
    `-BriefCheck`: then the launcher prints only the number of findings, and the Queue shows them. The full list is still
@@ -59,6 +59,9 @@ Parts:
   The extension does not review or commit while a filter or an included settings file is in the project.
 - The `.git` of repositories inside the project is read-only, up to a limit of the command line; the launcher warns about the rest.
   Changes in their files are reported after the session, because no diff shows them.
+- During a session Windows cannot delete, rename or replace what lies under a mount: the launcher keeps it open. Otherwise the mount
+  would be lost, and the agent would reach the real file or folder. Writing to it still works. If another program keeps such a
+  file for itself, the launcher refuses to start.
 - A check after a session that could not be done is never shown as "nothing found": the report has `incomplete`, the extension
   shows **Check not complete** until the user dismisses it, and the next start checks again.
 - The check also covers files that git and the Explorer cannot open (paths over 260 characters, names that end in a dot or space).
@@ -268,6 +271,8 @@ npm run package -- --out $env:TEMP\puddibox.vsix   # not into the project, see I
 |---|---|
 | the launcher refuses to start because of `.git` | no `.git` folder, or a worktree or submodule. Run `git init`, or open the main repository |
 | the launcher refuses to start because of a Git setting | git on Windows would run or read a file that the agent can make. Change the setting |
+| Windows says that `.env`, `node_modules` or a similar folder is used by another process | a session is running and protects it (`Lock-MountPoints`). Change it after the session |
+| `cannot be protected from being replaced during the session` | another program keeps the file for itself. Close that program and start again |
 | `Another window is starting or ending a sandbox` | wait for the other window of this project |
 | **Check not complete** | the check after the session failed, so changes can be missing from the list. Read the reason, look at the project |
 | a token or an API key is needed first | no key is stored for the chosen agent |

@@ -128,7 +128,9 @@ try {
         Set-Acl (Join-Path $Project 'locked') $acl
         $script:before = $real
         Assert-Review 'a folder that cannot be read' 'added locked'
-        $acl = New-Object Security.AccessControl.DirectorySecurity; $acl.SetAccessRuleProtection($false, $false); Set-Acl (Join-Path $Project 'locked') $acl
+        $acl = New-Object Security.AccessControl.DirectorySecurity; $acl.SetAccessRuleProtection($false, $false)
+        # Set-Acl would also write the audit rules, which only an administrator may do.
+        [IO.Directory]::SetAccessControl((Join-Path $Project 'locked'), $acl)
         Remove-Item -LiteralPath (Join-Path $Project 'locked') -Recurse -Force
     }
 

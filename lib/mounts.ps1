@@ -151,6 +151,32 @@ function Get-IsolatedVolume([string]$ProjectId, [string]$Rel) {
     return "claude-iso-$ProjectId-" + (($bytes[0..3] | ForEach-Object { $_.ToString('x2') }) -join '')
 }
 
+# When Windows deletes, renames or replaces a file or folder under a mount, the mount is gone in the running sandbox, and
+# the agent reaches the real one. Many editors save by replacing the file. So the launcher keeps everything under a mount
+# open until the session ends, and Windows refuses such a change. Returns the handles; throws when one is not possible.
+function Lock-MountPoints([string]$Root, [string[]]$Paths) {
+    Initialize-FileScan
+    $handles = New-Object Collections.ArrayList
+    try {
+        foreach ($p in @($Paths | Where-Object { $_ } | Select-Object -Unique)) {
+            $full = Join-Path $Root $p.Replace('/', '\')
+            for ($try = 1; ; $try++) {
+                try { [void]$handles.Add([PuddiboxFiles]::Hold($full)); break }
+                catch {
+                    # A virus scanner or an editor can hold a file for a moment.
+                    if ($try -ge 10) { throw "Refusing to start: '$p' cannot be protected from being replaced during the session, because another program uses it. Close that program and start again. $($_.Exception.GetBaseException().Message)" }
+                    Start-Sleep -Milliseconds 200
+                }
+            }
+        }
+    } catch { Unlock-MountPoints $handles; throw }
+    return , $handles
+}
+
+function Unlock-MountPoints($Handles) {
+    foreach ($h in @($Handles)) { if ($h) { $h.Dispose() } }
+}
+
 # The folders that had a volume so far, also those that are gone: their volumes still take space.
 function Read-IsolatedList([string]$File) {
     try { $list = Get-Content -Raw -Encoding UTF8 -LiteralPath $File -ErrorAction Stop | ConvertFrom-Json } catch { return }
