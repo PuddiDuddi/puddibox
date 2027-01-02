@@ -62,6 +62,7 @@ const frame = Buffer.from(
   'base64',
 );
 const name = '1767090000000-login-window.png';
+let installFails = false;
 function fixture(t, visible) {
   const messages = [],
     ctx = { subscriptions: [], extensionUri: 'ext' };
@@ -70,6 +71,7 @@ function fixture(t, visible) {
   cp.execFile = (file, args, opts, cb) => {
     assert.equal(opts.shell, false);
     calls.push([file, ...args]);
+    if (installFails && args.includes('-Install')) return cb(Error('x'), '', 'E: no such package');
     if (args.includes('open')) return cb(openCode ? Object.assign(Error('x'), { code: openCode }) : null, '', 'no such file');
     const result = args.includes('/usr/local/bin/tools-ctl')
       ? { schema: 1, request: { ...q, packages, state: 'waiting' } }
@@ -117,6 +119,18 @@ test('fake wslc: frame cache, typed answers and Windows file watcher', async (t)
   for (let i = 0; i < 40 && !messages.some((m) => m.state?.win); i++) await wait(25);
   await rt.handle('allowWin', id);
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'wsb-answer.json'))), { schema: 1, id, answer: 'session' });
+});
+test('a failed installation is shown until the user dismisses it', async (t) => {
+  packages = ['curl'];
+  installFails = true;
+  t.after(() => (installFails = false));
+  const { rt, messages } = fixture(t, true);
+  await wait(30);
+  const state = () => messages.findLast((m) => m.type === 'questions').state;
+  await rt.handle('installPkg', state().install.token);
+  assert.match(state().failure, /no such package/);
+  await rt.handle('dismissFailure');
+  assert.equal(state().failure, '');
 });
 test('live view and screenshots open in the page; questions survive a failed status read and a project change', async (t) => {
   packages = ['curl'];

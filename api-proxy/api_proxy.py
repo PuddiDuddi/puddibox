@@ -455,6 +455,8 @@ class Handler(BaseHTTPRequestHandler):
     # HTTP/1.0 to the agent: the body ends when the connection closes, so streamed (SSE)
     # responses pass through chunk by chunk without re-encoding.
     protocol_version = "HTTP/1.0"
+    # Seconds that the agent may leave a connection idle while it sends or reads.
+    timeout = 60
     server_version = "api-proxy"
     sys_version = ""
 
@@ -517,6 +519,9 @@ class Handler(BaseHTTPRequestHandler):
             self.deny(413, "request body too large")
             return
         body = self.rfile.read(length) if length else None
+        if body is not None and len(body) != length:
+            self.deny(400, "the request body is shorter than announced")
+            return
         if self.command == "GET" and body is not None:
             self.deny(400, "a GET request has no body")
             return

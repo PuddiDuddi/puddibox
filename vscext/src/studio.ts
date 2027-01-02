@@ -117,7 +117,11 @@ export function registerStudio(ctx: vscode.ExtensionContext, watcher: SessionWat
         const post = (m: object) => {
           if (!closed) void p.webview.postMessage(m);
         };
-        const win = windowsTools(post, !!st?.features?.includes('winTools'));
+        const win = windowsTools((m: object) => {
+          post(m);
+          // The reminder in the queue depends on the last check.
+          if ((m as { type?: string }).type === 'updates') refreshDock();
+        }, !!st?.features?.includes('winTools'));
         const running = () => !!watcher.sessions.find((s) => s.running && s.id === st?.id);
         let built: Map<string, string> | null = null;
         const settings = settingsPage(ctx, post, watcher);

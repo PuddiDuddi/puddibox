@@ -62,7 +62,7 @@ export function registerSessionIndicator(ctx: vscode.ExtensionContext, watcher: 
     tip.appendMarkdown(s
       ? `Session: ${s.mode}, auth: ${s.auth}, container ${esc(s.agentContainer)}\n\n`
       : 'No running session.\n\n');
-    if (alerts) tip.appendMarkdown(`$(report) ${alerts} file(s) outside Git that Windows can run. See the dock.\n\n`);
+    if (alerts) tip.appendMarkdown(`$(report) ${alerts} item(s) of the last check are open. See the dock.\n\n`);
     if (others > 0) tip.appendMarkdown(`${others} other running sandbox(es).\n\n`);
     tip.appendMarkdown('*Click to show or hide the puddibox dock*');
     item.tooltip = tip;

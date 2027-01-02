@@ -12,10 +12,20 @@ type Store = Record<string, { at: string; paths: string[] }>;
 const CARRY = 'puddibox.reviewCarried';
 type Carried = Record<string, { at: string; items: (ReviewChange & { kept?: boolean })[] }>;
 
+/** Stands for "the check was not complete" in the list, so it is kept and carried like a finding. No Windows file has this name. */
+export const INCOMPLETE = '?incomplete';
+
+/** Why the check was not complete, short enough to show. Undefined: it was. */
+export function incompleteReason(r: LastReview): string | undefined {
+  const v: unknown = r.incomplete;
+  const text = typeof v === 'string' ? v.replace(/[\x00-\x1f\x7f\u200b-\u200f\u2028-\u202e\u2066-\u2069]+/g, ' ').trim() : '';
+  return text ? (text.length > 300 ? `${text.slice(0, 300)}…` : text) : undefined;
+}
+
 export function isChange(c: unknown): c is ReviewChange {
   const o = c as ReviewChange;
   return !!o && (o.change === 'added' || o.change === 'removed' || o.change === 'changed')
-    && typeof o.path === 'string' && o.path.length > 0 && o.path.length < 1024;
+    && typeof o.path === 'string' && o.path.length > 0 && o.path.length < 40000;
 }
 
 function done(ctx: vscode.ExtensionContext, project: string, at: string): Set<string> {
@@ -28,14 +38,16 @@ function done(ctx: vscode.ExtensionContext, project: string, at: string): Set<st
  * hook or a link cannot make Windows run anything.
  */
 export function openAlerts(ctx: vscode.ExtensionContext, project: string, r: LastReview | null | undefined): ReviewChange[] {
-  if (!r || typeof r.at !== 'string' || !Array.isArray(r.changes)) return [];
+  if (!r || typeof r.at !== 'string') return [];
   const checked = done(ctx, project, r.at);
   return allChanges(ctx, project, r).filter((c) => c.change !== 'removed' && !checked.has(c.path));
 }
 
 /** The findings of the last check, and the older ones that were open when its session started. */
 export function allChanges(ctx: vscode.ExtensionContext, project: string, r: LastReview): ReviewChange[] {
-  const now = (Array.isArray(r.changes) ? r.changes : []).filter(isChange);
+  const now = (Array.isArray(r.changes) ? r.changes : []).filter(isChange).filter((c) => c.path !== INCOMPLETE);
+  const why = incompleteReason(r);
+  if (why) now.unshift({ change: 'changed', path: INCOMPLETE, detail: why });
   const old = ctx.globalState.get<Carried>(CARRY, {})[project.toLowerCase()];
   if (!old || old.at === r.at) return now;
   const names = new Set(now.map((c) => c.path));

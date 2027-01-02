@@ -1,0 +1,10 @@
+[
+  { "markers": ["package.json"], "folders": ["node_modules"] },
+  { "markers": ["pyproject.toml", "requirements.txt"], "folders": [".venv", "venv"] },
+  { "markers": ["*.csproj", "*.fsproj", "*.vbproj"], "folders": ["obj", "bin"] },
+  { "markers": ["Cargo.toml"], "folders": ["target"] },
+  { "markers": ["pom.xml"], "folders": ["target"] },
+  { "markers": ["build.gradle", "build.gradle.kts"], "folders": [".gradle", "build"] },
+  { "markers": ["CMakeLists.txt"], "folders": ["build"] },
+  { "markers": ["composer.json"], "folders": ["vendor"] }
+]

@@ -116,3 +116,39 @@ test('only exact host names, never the API of an agent', () => {
   for (const x of [{ state: 'allowed' }, { id: 'x' }, { expiresAt: '2020-01-01T00:00:00Z' }, { reason: 1 }]) assert.equal(read(['a.org'], x), undefined);
   assert.equal(domainQuestion('{"schema":1}'), undefined);
 });
+
+test('the API of an agent is refused for a running session too', async () => {
+  const before = calls.length;
+  assert.match(await applyLive(session, ['a.org', 'eu.api.openai.com']), /would open the API of an agent/);
+  assert.equal(calls.length, before);
+});
+
+test('a new list is tested before the proxy reads it, and a bad one changes nothing', { skip: process.platform === 'win32' }, async () => {
+  calls.length = 0;
+  await applyLive(session, ['new.org']);
+  const script = calls.at(-1)[calls.at(-1).indexOf('-c') + 1];
+  const box = fs.mkdtempSync(path.join(home, 'proxy-')), bin = path.join(box, 'bin'), log = path.join(box, 'log'), list = path.join(box, 'allowed_domains.txt');
+  fs.mkdirSync(bin);
+  const program = (name, body) => fs.writeFileSync(path.join(bin, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+  program('squid', `echo "parse $(cat '${list}')" >> '${log}'; exit \${BAD:-0}`);
+  program('pidof', 'echo 4242');
+  program('sleep', ':');
+  fs.writeFileSync(path.join(box, 'squid.conf'), `acl x dstdomain "${list}"\n`);
+  // kill is a part of the shell, so a function stands in for it.
+  const text = `kill() { echo "kill $*" >> '${log}'; }\n` + script.replaceAll('/run/squid', box).replaceAll('/etc/squid', box);
+  const run = (bad) => {
+    fs.writeFileSync(list, 'old.org\n');
+    fs.rmSync(log, { force: true });
+    const r = cp.spawnSync('sh', ['-c', text, 'sh', 'new.org'], { env: { PATH: `${bin}:${process.env.PATH}`, BAD: bad } });
+    return [r.status === 0, fs.readFileSync(list, 'utf8'), fs.readFileSync(log, 'utf8')];
+  };
+  assert.deepEqual(run('1'), [false, 'old.org\n', 'parse old.org\n']);
+  assert.deepEqual(run('0'), [true, 'new.org\n', 'parse old.org\nkill -HUP 4242\n']);
+});
+
+test('with all sites open, private and translated addresses stay closed, as in squid.conf', () => {
+  const ranges = (text, name) => [...text.matchAll(new RegExp(`^acl ${name} dst (.*)$`, 'gm'))].flatMap((m) => m[1].trim().split(/\s+/)).sort();
+  const own = ranges(fs.readFileSync(path.join(__dirname, '../src/internet.ts'), 'utf8'), 'private_dst');
+  for (const r of ['192.0.0.0/24', '198.18.0.0/15', '64:ff9b:1::/48', '2001::/32', '2002::/16', '169.254.0.0/16', 'fc00::/7']) assert.ok(own.includes(r), r);
+  assert.deepEqual(own, ranges(fs.readFileSync(path.join(__dirname, '../../proxy/squid.conf'), 'utf8'), 'to_private'));
+});

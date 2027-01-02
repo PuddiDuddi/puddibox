@@ -29,6 +29,7 @@ const space = () => h('i.grow'),
 const { block, tail, title: titleRow, ends, plural } = pb;
 const { selectOf } = pbSettings;
 pbSettings.send = setting;
+pbStorage.send = setting;
 const few = (list) => (list.length > 6 ? list.slice(0, 5).join(', ') + ' and ' + (list.length - 5) + ' more' : list.join(', '));
 /** Redraws the chips of a long field without a jump: at the end after adding, else where the user was. */
 function redraw(field, input, items) {
@@ -69,6 +70,7 @@ let tools = [],
   waiting = '',
   progress = '',
   received = false,
+  checkedAt,
   checking = false;
 
 const railBox = h('nav.rail'),
@@ -77,7 +79,7 @@ const railBox = h('nav.rail'),
 root.replaceChildren(railBox, bodyBox, queueBox);
 pb.root = root;
 
-const PAGES = { session: 'Session', changes: 'Changes', screen: 'Screen', network: 'Network', image: 'Image', settings: 'Settings' };
+const PAGES = { session: 'Session', changes: 'Changes', screen: 'Screen', network: 'Network', image: 'Image', storage: 'Storage', settings: 'Settings' };
 /** The normal line of a page: a colour and a few words. */
 const LINES = {
   session: (v) => {
@@ -86,6 +88,7 @@ const LINES = {
   },
   changes: (v) => {
     const r = v.review, left = logic.leftovers(v).length;
+    if (v.incomplete) return ['need', 'Check not complete'];
     if (left) return ['need', left + ' outside Git'];
     return r?.id ? ['wait', plural(r.chosen, 'file') + ' to review'] : r ? ['off', plural(r.total, 'file')] : ['off', 'None'];
   },
@@ -95,6 +98,7 @@ const LINES = {
   },
   network: (v) => (v.internetOpen ? ['need', 'All sites open'] : ['off', v.domains.length + ' open' + (v.net?.blocked.length ? ', ' + v.net.blocked.length + ' blocked' : '')]),
   image: (v) => (v.images?.state === 'missing' ? ['need', 'Not built'] : v.updateDue ? ['wait', 'Updates available'] : ['off', v.agentImage ? label(v.agentImage.selected) : 'Unknown']),
+  storage: (v) => (!v.disk ? ['off', 'Volumes and files'] : v.disk.free < 10 * 1073741824 ? ['wait', pbStorage.size(v.disk.free) + ' free'] : ['off', pbStorage.size(v.disk.used) + ' used']),
   settings: (v) => (v.tokenStored ? ['off', 'Key stored'] : ['need', 'No key']),
 };
 /** The full text of a result: a long error, or the output of a build. */
@@ -302,6 +306,7 @@ const PAGE = {
   screen: () => renderScreen(),
   network: () => renderNetwork(),
   image: () => linux(),
+  storage: () => renderStorage(),
   settings: () => renderSettings(),
 };
 /** Draws the page unless the user is typing or choosing in it. */
@@ -324,6 +329,7 @@ function go(p) {
   bodyBox.replaceChildren();
   render();
   if (page === 'network') send('network');
+  if (page === 'storage') pbStorage.load();
   if (page === 'settings') {
     setting('load');
     if (s?.available) win('list');
@@ -339,14 +345,17 @@ pb.saveWidth = (name, px) => send('layout', { name, px });
 
 /** The part of the session state that a page draws; only a change of it redraws the page. */
 const slices = {};
+/** A session ran at the last state. */
+let ran = false;
 function sliceOf() {
   const v = pbQueue.state;
   if (page === 'changes') return pbQueue.slice();
   if (page === 'session') return JSON.stringify([v, pb.bypass, pb.screens().shots.map((x) => x.name)]);
   if (page === 'screen') return JSON.stringify([pb.screens().live, pb.screens().shots.map((x) => x.name), !!v?.session, v?.web]);
   if (!v) return '';
-  if (page === 'image') return JSON.stringify([v.disk]);
-  return JSON.stringify(page === 'network' ? [v.net, v.domains, v.api, v.session?.mode, v.internetOpen] : [v.windowsSandbox, v.volumes, v.project, pbQueue.questions.denied]);
+  if (page === 'image') return '';
+  if (page === 'storage') return JSON.stringify([v.disk, v.project?.id, v.dependencies?.extra]);
+  return JSON.stringify(page === 'network' ? [v.net, v.domains, v.api, v.session?.mode, v.internetOpen] : [v.windowsSandbox, v.envFiles, v.project, pbQueue.questions.denied]);
 }
 function dockChanged(always) {
   const v = pbQueue.state;
@@ -357,6 +366,9 @@ function dockChanged(always) {
   renderRail();
   renderQueue();
   pb.tick();
+  // What may be deleted depends on the session.
+  if (page === 'storage' && ran !== !!v?.session) pbStorage.load();
+  ran = !!v?.session;
   if (!always && slices[page] === sliceOf()) return;
   if (page === 'changes') return renderBody();
   // Typed text in the image editor is not in the state.
@@ -487,7 +499,17 @@ function renderSettings() {
   const tools = h('section');
   tools.id = 'wintools';
   renderWindows(tools);
-  bodyBox.replaceChildren(header('Settings'), area(h('div.narrow', pbSettings.allProjects(prefs), pbSettings.thisProject(pbQueue.state, pbQueue.questions.denied), tools)));
+  bodyBox.replaceChildren(header('Settings'), area(h('div.narrow', pbSettings.allProjects(prefs), pbSettings.thisProject(pbQueue.state, pbQueue.questions.denied, true), tools)));
+}
+// ---- Storage --------------------------------------------------------------------------
+
+function renderStorage() {
+  const v = pbQueue.state, extra = v?.dependencies?.extra || [];
+  const cache = s?.canClean
+    ? line('Build cache', 'Layers of earlier image builds, at most 10 GB. If no session runs, Clear also shrinks the disk file of wslc; Windows may ask for administrator rights.', btn('Clear', () => send('cleanCache'), '', !!build?.running || pbStatus.running('image')))
+    : '';
+  bodyBox.replaceChildren(header('Storage', '', pbStorage.actions()), area(pbStorage.draw(v, cache),
+    extra.length ? [h('h2', 'Extra separate folders'), h('p.hint', 'Added for this project with -SetIsolated: ' + few(extra))] : ''));
 }
 // ---- Network --------------------------------------------------------------------------
 
@@ -986,8 +1008,6 @@ function linux() {
   const all = [
     h('h2', 'All images'),
     s.updated ? line('Updates', s.updated.text + '. New versions of all programs; takes a few minutes.', btn('Update all', () => send('updateAll'), s.updated.due ? 'primary' : '', busy)) : '',
-    s.canClean ? line('Build cache', 'Layers of earlier builds, at most 10 GB. If no session runs, Clear also shrinks the disk file of wslc; Windows may ask for administrator rights.', btn('Clear', () => send('cleanCache'), '', busy)) : '',
-    pbQueue.state?.disk ? line('Disk', (pbQueue.state.disk.used / 1073741824).toFixed(1) + ' GB used by images, containers and volumes, ' + Math.round(pbQueue.state.disk.free / 1073741824) + ' GB free') : '',
   ];
   bodyBox.replaceChildren(title, area(form, h('div.parts', h('div', h('h2', 'Added in this image'), added()), h('div', h('h2', 'In every image'), included())), all));
   if (s.creating && !busy) queueMicrotask(() => document.querySelector('.form .chips input')?.focus());
@@ -1036,6 +1056,7 @@ function renderWindows(form) {
     form.append(
       row(
         h('div.cap', 'FROM WINGET　' + tools.length),
+        tools.length ? hint(pbStorage.checked(checkedAt)) : '',
         space(),
         !missing &&
           btn(
@@ -1056,7 +1077,7 @@ function renderWindows(form) {
       const newer = updates.find((u) => u.id === t.id && u.version === t.version);
       const item = h(
         'div.entry',
-        h('div.name', h('b', t.name), h('code', t.id)),
+        h('div.name', h('b', t.name), h('code', t.id), pbStorage.day(t.installedAt) ? h('small', 'Installed ' + pbStorage.day(t.installedAt)) : ''),
         h('code', t.version, newer ? ' → ' + newer.newVersion : ''),
         kind(t),
         newer && btn('Update', () => win('update', t.id), 'link', !!progress),
@@ -1247,7 +1268,7 @@ window.onmessage = ({ data: m }) => {
       s = m;
       enabled = s.enabled;
       dirty = false;
-      if (page === 'image' || page === 'settings') renderBody();
+      if (['image', 'storage', 'settings'].includes(page)) renderBody();
       return;
     case 'close':
       if (!document.querySelector('dialog[open]')) minimize('close');
@@ -1265,6 +1286,10 @@ window.onmessage = ({ data: m }) => {
       if (m.note) pbStatus.done('settings', 'save', m.note.ok, m.note.text.split(/[.:] /)[0].replace(/\.$/, ''), m.note.text.length > 30 ? { output: () => m.note.text } : undefined);
       else pbStatus.clear('settings', 'save');
       if (page === 'settings') renderBody();
+      return;
+    case 'maintenance':
+      pbStorage.receive(m);
+      if (page === 'storage') renderBody();
       return;
     case 'network':
       if (m.saved) {
@@ -1309,18 +1334,18 @@ window.onmessage = ({ data: m }) => {
     case 'build': {
       const fresh = !build?.running;
       build = { ...m, running: true };
-      if (fresh) pbStatus.run('image', 'build', m.clean ? 'Clearing' : m.title ? 'Building ' + m.title : 'Building', { since: m.started, cancel: () => send('cancelBuild') });
+      if (fresh) pbStatus.run(m.clean ? 'storage' : 'image', 'build', m.clean ? 'Clearing' : m.title ? 'Building ' + m.title : 'Building', { since: m.started, cancel: () => send('cancelBuild') });
       output?.fresh();
-      if (fresh && page === 'image') renderBody();
+      if (fresh && ['image', 'storage'].includes(page)) renderBody();
       return;
     }
     case 'built': {
       const lines = m.lines || [];
       build = { ...m, running: false, bad: /Debian has no package ([a-z0-9+.-]*[a-z0-9+])/.exec(m.error || '')?.[1] };
       const text = m.clean ? (m.ok ? /[\d.]+ ?[KMGT]?B/.exec(lines.at(-1) || '')?.[0] : '') : '';
-      pbStatus.done('image', 'build', m.ok, m.clean ? (m.ok ? (text ? text + ' freed' : 'Cache cleared') : 'Cache not cleared') : m.ok ? 'Built' : 'Build failed',
+      pbStatus.done(m.clean ? 'storage' : 'image', 'build', m.ok, m.clean ? (m.ok ? (text ? text + ' freed' : 'Cache cleared') : 'Cache not cleared') : m.ok ? 'Built' : 'Build failed',
         m.ok && !m.clean ? undefined : { output: () => [m.ok ? '' : m.error, ...lines].filter(Boolean).join('\n') || 'No output.' });
-      if (page === 'image') renderBody();
+      if (['image', 'storage'].includes(page)) renderBody();
       return;
     }
     case 'error': {
@@ -1328,10 +1353,10 @@ window.onmessage = ({ data: m }) => {
       checking = false;
       waiting = '';
       if (missing && m.kind === 'updates') return;
-      const where = { build: 'image', updateAll: 'image', cleanCache: 'image', select: 'image', use: 'image', new: 'image', duplicate: 'image', delete: 'image', file: 'image', findPackage: 'image', checkPackages: 'image', win: 'settings', settings: 'settings', saveDomains: 'network', webTools: 'network', domainFile: 'network' }[m.action] || page;
+      const where = { build: 'image', updateAll: 'image', cleanCache: 'storage', select: 'image', use: 'image', new: 'image', duplicate: 'image', delete: 'image', file: 'image', findPackage: 'image', checkPackages: 'image', win: 'settings', settings: 'settings', saveDomains: 'network', webTools: 'network', domainFile: 'network' }[m.action] || page;
       if (['build', 'updateAll', 'cleanCache'].includes(m.action)) build = null;
       if (where === 'network') savingDomains = false;
-      const key = { image: 'build', settings: m.action === 'win' ? 'tools' : 'save', network: m.action === 'webTools' ? 'web' : 'list' }[where] || 'error';
+      const key = { image: 'build', storage: 'build', settings: m.action === 'win' ? 'tools' : 'save', network: m.action === 'webTools' ? 'web' : 'list' }[where] || 'error';
       const text = m.text.replace(/^(Error: )+/, '');
       pbStatus.done(where, key, false, text.split(/\. |\n/)[0].replace(/\.$/, ''), { output: () => text });
       renderBody();
@@ -1344,6 +1369,7 @@ window.onmessage = ({ data: m }) => {
       files = m.files;
       tools = m.tools;
       enabled = m.enabled;
+      checkedAt = m.checkedAt;
       if (enabled && !received && !missing && !checking && tools.length) {
         checking = true;
         win('updates');
@@ -1372,6 +1398,7 @@ window.onmessage = ({ data: m }) => {
     case 'updates':
       checking = false;
       updates = Array.isArray(m.items) ? m.items : [];
+      if (m.checkedAt) checkedAt = m.checkedAt;
       if (page !== 'settings') return;
       renderBody();
       return;
@@ -1398,7 +1425,7 @@ function openSearch() {
     ...Object.entries(PAGES).map(([k, t]) => [t, 'Page', () => go(k)]),
     ...(v?.project && !v.starting ? [v.session ? ['Stop session', 'Session', () => act('stop')] : logic.setupLeft(v).length ? null : ['Start session', 'Session', startSession]] : []),
     ['Update all images', 'Image', () => { go('image'); send('updateAll'); }],
-    s?.canClean ? ['Clear the build cache', 'Image', () => { go('image'); send('cleanCache'); }] : null,
+    s?.canClean ? ['Clear the build cache', 'Storage', () => { go('storage'); send('cleanCache'); }] : null,
     ...(s?.names || []).filter(() => !dirty && !s.creating).map((n) => [img(n), 'Image', () => { send('select', n); go('image'); }]),
     ['Replace key', 'Settings', () => setting('setToken')],
     ['Windows tools', 'Settings', () => go('windows')],

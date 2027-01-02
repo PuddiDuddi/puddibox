@@ -27,6 +27,8 @@ export interface FileDiff {
   plus?: number;
   minus?: number;
 }
+/** The bytes that a diff shows; absent when it does not show the text. A deleted file has none. */
+export interface ShownDiff { diff: FileDiff; data?: Buffer }
 
 type Read = { status: 'ok'; data: Buffer } | { status: 'large' | 'link' | 'folder' | 'missing' };
 
@@ -204,7 +206,7 @@ export function diffLines(before: Buffer, after: Buffer): { lines: DiffLine[]; m
   return { lines: out, more, plus: ops.filter((x) => x === '+').length, minus: ops.filter((x) => x === '-').length };
 }
 
-const none = (status: FileDiff['status'], note: string): FileDiff => ({ status, note, lines: [], more: 0 });
+const without = (status: FileDiff['status'], note: string): FileDiff => ({ status, note, lines: [], more: 0 });
 
 const WHY = {
   large: 'Too large to show here.',
@@ -215,6 +217,12 @@ const WHY = {
 
 /** `from` is the path in the last commit; undefined for a file that the commit does not have. */
 export async function fileDiff(gitPath: string | undefined, project: string, rel: string, from: string | undefined, deleted: boolean): Promise<FileDiff> {
+  return (await shownDiff(gitPath, project, rel, from, deleted)).diff;
+}
+
+/** The same with the bytes it was made from. The file is read once. */
+export async function shownDiff(gitPath: string | undefined, project: string, rel: string, from: string | undefined, deleted: boolean): Promise<ShownDiff> {
+  const none = (status: FileDiff['status'], note: string): ShownDiff => ({ diff: without(status, note) });
   const after: Read = deleted ? { status: 'ok', data: Buffer.alloc(0) } : readInside(project, rel);
   if (after.status !== 'ok') return none(after.status, WHY[after.status]);
   let before: Read = { status: 'ok', data: Buffer.alloc(0) };
@@ -232,7 +240,7 @@ export async function fileDiff(gitPath: string | undefined, project: string, rel
   if (binary(before.data) || binary(after.data)) return none('binary', 'Binary file.');
   const d = diffLines(before.data, after.data);
   if (!d.lines.length && !note) note = 'No difference in the text (line endings or file mode only).';
-  return { status: 'ok', note, ...d };
+  return { diff: { status: 'ok', note, ...d }, data: deleted ? undefined : after.data };
 }
 
 /** The folder of a file, created where needed. Refuses links on the way. */

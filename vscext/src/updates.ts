@@ -12,12 +12,12 @@ export const REMIND_DAYS = 7;
 
 export interface Updated { /** Full days since the last update; undefined when it is not known. */ days?: number; due: boolean }
 
-export function ageOf(text: string | undefined, now = Date.now()): Updated {
+export function ageOf(text: string | undefined, now = Date.now(), remind = REMIND_DAYS): Updated {
   const at = Date.parse((text ?? '').trim());
   // A time in the future (clock changed) counts as not known.
   if (!Number.isFinite(at) || at > now + DAY) return { due: true };
   const days = Math.max(0, Math.floor((now - at) / DAY));
-  return { days, due: days >= REMIND_DAYS };
+  return { days, due: days >= remind };
 }
 
 /** Undefined before the first build: there is nothing to update then. */
@@ -30,23 +30,32 @@ export function lastUpdate(): Updated | undefined {
 export const updatedText = (u: Updated): string =>
   u.days === undefined ? 'Not updated yet' : u.days === 0 ? 'Updated today' : `Updated ${u.days} day${u.days === 1 ? '' : 's'} ago`;
 
-/** Reminds once a day while an update is due. The file makes all VS Code windows share one reminder. */
-export function registerReminder(ctx: vscode.ExtensionContext): void {
-  const mark = path.join(dir, 'reminded.txt');
+export interface Reminder { text: string; button: string; run(): unknown }
+
+/** Asks `due` every hour and shows its reminder at most once a day. The file makes all VS Code windows share it. */
+export function remindDaily(ctx: vscode.ExtensionContext, mark: string, due: () => Promise<Reminder | undefined>): void {
   async function check(): Promise<void> {
     if (!vscode.window.state.focused) return;
-    const u = lastUpdate();
-    if (!u?.due) return;
+    const r = await due();
+    if (!r) return;
     try { if (Date.now() - fs.statSync(mark).mtimeMs < DAY) return; } catch { /* not reminded yet */ }
     try { fs.writeFileSync(mark, new Date().toISOString()); } catch { return; }
-    const pick = await vscode.window.showInformationMessage(
-      u.days === undefined
-        ? 'puddibox: the programs in your images have not been updated yet.'
-        : `puddibox: the programs in your images were last updated ${u.days} days ago. An update brings security fixes.`,
-      'Update all', 'Remind me tomorrow');
-    if (pick === 'Update all') await vscode.commands.executeCommand('puddibox.updateImages');
+    if ((await vscode.window.showInformationMessage(r.text, r.button, 'Remind me tomorrow')) === r.button) await r.run();
   }
   const run = (): void => { void check().catch(() => undefined); };
   const first = setTimeout(run, 60_000), timer = setInterval(run, 3_600_000);
   ctx.subscriptions.push({ dispose: () => { clearTimeout(first); clearInterval(timer); } });
+}
+
+export function registerReminder(ctx: vscode.ExtensionContext): void {
+  remindDaily(ctx, path.join(dir, 'reminded.txt'), async () => {
+    const u = lastUpdate();
+    return u?.due ? {
+      text: u.days === undefined
+        ? 'puddibox: the programs in your images have not been updated yet.'
+        : `puddibox: the programs in your images were last updated ${u.days} days ago. An update brings security fixes.`,
+      button: 'Update all',
+      run: () => vscode.commands.executeCommand('puddibox.updateImages'),
+    } : undefined;
+  });
 }

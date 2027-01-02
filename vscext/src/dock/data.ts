@@ -18,9 +18,11 @@ import { agentInImage, agentName, chosenProvider } from '../provider';
 import { WebServers, previewPort, webServers } from '../preview';
 import { changedPaths, gitPath } from '../gitChanges';
 import { trackedPaths } from '../gitCommit';
+import { Dependencies, dependencies, envFiles } from '../projectOptions';
 import { ReviewState, reviewState } from '../review';
 import { dataDir, isLocalFolder } from '../home';
-import { allChanges, markChecked, openAlerts } from '../reviewState';
+import { toolsDue } from '../toolDates';
+import { INCOMPLETE, allChanges, markChecked, openAlerts } from '../reviewState';
 import { access, WsbMode, getWsbMode } from '../wsbMode';
 import { currentProjectPath, getProjectStatus, isApiDomain, launcherPath, statusError } from '../launcher';
 import { runWslc } from '../wslc';
@@ -89,15 +91,23 @@ export interface DockState {
       detail: string;
       reason: string;
       /** What is on disk now. */
-      entry: 'file' | 'dir' | 'link' | 'missing';
+      entry: 'file' | 'dir' | 'link' | 'missing' | 'odd';
       canDelete: boolean;
     }[];
   };
+  /** Why a check was not complete, until the user dismisses it. */
+  incomplete?: string;
   volumes: { kind: VolumeKind; name: string; removable: boolean }[];
+  /** What the next session sees of the .env files. Absent with an older launcher. */
+  envFiles?: 'hidden' | 'shown' | 'saving';
+  /** What "Reset dependencies" is about. Absent with an older launcher. */
+  dependencies?: Dependencies;
   tokenStored: boolean;
   images: { state: 'ok' | 'missing' | 'unknown'; built: string; missing: string[] };
   /** Set when the last full update of the images is 7 days old or more. */
   updateDue?: string;
+  /** Set when the Windows tools from winget were not checked for updates for 30 days. */
+  toolsDue?: string;
   /** Agent image of this project. Absent when the project status is unknown. */
   agentImage?: {
     selected: string;
@@ -142,6 +152,17 @@ export function entryKind(full: string): 'file' | 'dir' | 'link' | 'missing' {
   }
 }
 
+/** Explorer and VS Code stop at this length. */
+const MAX_PATH = 248;
+/**
+ * False for a path that Windows programs read as another one or not at all: a part that ends in a dot or a
+ * space ("a.exe." means "a.exe"), a device name, a stream, or a very long path. It is shown, never opened or deleted.
+ */
+export function isPlainPath(project: string, rel: string): boolean {
+  return path.resolve(project).length + 1 + rel.length <= MAX_PATH
+    && !slashes(rel).split('/').some((x) => x !== '.' && (/[. ]$|[:*?"<>|\x00-\x1f]/.test(x) || /^(con|prn|aux|nul|conin\$|conout\$|(com|lpt)[0-9\u00b9\u00b2\u00b3]) *(\.|$)/i.test(x)));
+}
+
 /** The root .git and its files are never deleted from the dock. */
 export function isRootGit(rel: string): boolean {
   const r = rel.replace(/\\/g, '/').toLowerCase();
@@ -164,17 +185,19 @@ export async function outsideGit(ctx: vscode.ExtensionContext, project: string, 
   // A file that is gone cannot run. It is listed again if it comes back.
   const open = openAlerts(ctx, project, r).filter((c) => {
     const full = changePath(project, c.path);
-    return !full || entryKind(full) !== 'missing';
+    return c.path === INCOMPLETE || !full || !isPlainPath(project, c.path) || entryKind(full) !== 'missing';
   });
   const listed = open.length ? await changedPaths(project) : undefined;
   if (!listed) return open;
   const inReview = new Set(listed.map((f) => f.path));
-  const rest = open.filter((c) => !inReview.has(slashes(c.path)));
-  const maybe = rest.filter((c) => c.inGit === true).map((c) => slashes(c.path));
+  const rest = open.filter((c) => !inReview.has(slashes(c.path)) || !isPlainPath(project, c.path));
+  // A submodule is in the index too, but a commit does not hold what changed in it.
+  const isDir = (c: ReviewChange): boolean => { const full = changePath(project, c.path); return !!full && entryKind(full) === 'dir'; };
+  const maybe = rest.filter((c) => c.inGit === true && !isDir(c)).map((c) => slashes(c.path));
   const git = maybe.length ? await gitPath() : undefined;
   if (!git) return rest;
   const done = new Set(await trackedPaths(git, project, maybe).catch(() => []));
-  const committed = rest.filter((c) => c.inGit === true && done.has(slashes(c.path)));
+  const committed = rest.filter((c) => c.inGit === true && !isDir(c) && done.has(slashes(c.path)));
   if (!committed.length) return rest;
   await markChecked(ctx, project, r.at, committed.map((c) => c.path));
   return rest.filter((c) => !committed.includes(c));
@@ -303,6 +326,36 @@ async function setupSteps(project: string, st: ProjectStatus, images: DockState[
   ];
 }
 
+/** What the check after the last session found, as the dock shows it. */
+export async function lastCheck(ctx: vscode.ExtensionContext, project: string, r: LastReview): Promise<Pick<DockState, 'lastSession' | 'alerts' | 'incomplete'>> {
+  const out: Pick<DockState, 'lastSession' | 'alerts' | 'incomplete'> = {};
+  const changes = allChanges(ctx, project, r);
+  const all = await outsideGit(ctx, project, r);
+  const open = all.filter((c) => c.path !== INCOMPLETE);
+  out.incomplete = all.find((c) => c.path === INCOMPLETE)?.detail;
+  out.lastSession = { when: reviewWhen(r), flagged: open.length, leftover: r.kind === 'leftover', committed: typeof r.committed === 'number' ? r.committed : 0 };
+  shownReview = { project, review: r, changes };
+  if (open.length) {
+    out.alerts = {
+      when: reviewWhen(r),
+      kind: r.kind === 'leftover' ? 'leftover' : 'session',
+      items: open.map((c) => {
+        const full = changePath(project, c.path);
+        const entry = full ? (isPlainPath(project, c.path) ? entryKind(full) : 'odd') : slashes(c.path) === '.' ? 'dir' : 'missing';
+        return {
+          change: c.change === 'changed' ? 'changed' : 'added',
+          path: slashes(c.path),
+          detail: typeof c.detail === 'string' ? c.detail.slice(0, 300) : '',
+          reason: typeof c.reason === 'string' && c.reason ? c.reason.slice(0, 200) : 'Windows can run or trust this file.',
+          entry,
+          canDelete: !!full && c.change === 'added' && entry !== 'missing' && entry !== 'odd' && !isRootGit(c.path),
+        };
+      }),
+    };
+  }
+  return out;
+}
+
 export async function buildDockState(ctx: vscode.ExtensionContext, watcher: SessionWatcher, force = false): Promise<DockState> {
   const cfg = vscode.workspace.getConfiguration('puddibox');
   const base: DockState = {
@@ -363,34 +416,13 @@ export async function buildDockState(ctx: vscode.ExtensionContext, watcher: Sess
 
   shownReview = undefined;
   const r = st.lastReview;
-  if (r && typeof r.at === 'string') {
-    const changes = allChanges(ctx, project, r);
-    const open = await outsideGit(ctx, project, r);
-    base.lastSession = { when: reviewWhen(r), flagged: open.length, leftover: r.kind === 'leftover', committed: typeof r.committed === 'number' ? r.committed : 0 };
-    shownReview = { project, review: r, changes };
-    if (open.length) {
-      base.alerts = {
-        when: reviewWhen(r),
-        kind: r.kind === 'leftover' ? 'leftover' : 'session',
-        items: open.map((c) => {
-          const full = changePath(project, c.path);
-          const entry = full ? entryKind(full) : 'missing';
-          return {
-            change: c.change === 'changed' ? 'changed' : 'added',
-            path: slashes(c.path),
-            detail: typeof c.detail === 'string' ? c.detail.slice(0, 300) : '',
-            reason: typeof c.reason === 'string' && c.reason ? c.reason.slice(0, 200) : 'Windows can run or trust this file.',
-            entry,
-            canDelete: !!full && c.change === 'added' && entry !== 'missing' && !isRootGit(c.path),
-          };
-        }),
-      };
-    }
-  }
+  if (r && typeof r.at === 'string') Object.assign(base, await lastCheck(ctx, project, r));
 
   base.review = await reviewState(project, r?.at);
 
   base.volumes = VOLUME_KINDS.map((k) => ({ kind: k, name: st.volumes[k], removable: idle }));
+  base.envFiles = envFiles(st);
+  base.dependencies = dependencies(st, !idle);
   base.tokenStored = st.tokenStored;
   base.usage = usage();
   base.disk = await disk(force);
@@ -418,6 +450,7 @@ export async function buildDockState(ctx: vscode.ExtensionContext, watcher: Sess
   if (mine) for (const d of sessionDomains(mine)) if (!base.domains.some((x) => x.name === d)) base.domains.push({ name: d, note: 'session' });
   const updated = lastUpdate();
   if (updated?.due) base.updateDue = updatedText(updated);
+  base.toolsDue = toolsDue(st.features);
   const [net, api] = await Promise.all([
     mine?.egressContainer ? network(mine.egressContainer, base.domains.map((d) => d.name), base.internetOpen === true) : undefined,
     mine?.apiContainer ? logText(mine.apiContainer, API_LOG_LINES).then(parseApiLog) : undefined,

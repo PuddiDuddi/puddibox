@@ -22,6 +22,7 @@
 
     if (s.launcherInProject) add(2, 'launcher', 'Launcher inside a project', s.launcherInProject);
     if (s.internetOpen) add(2, 'internet', 'All public sites are open', 'The allowlist is not in use.');
+    if (s.incomplete) add(2, 'incomplete', 'Check not complete', s.incomplete);
     if (q.failure) add(3, 'install', 'Installation failed', 'Package installation');
     const steps = setupLeft(s);
     if (steps.length) add(3, 'setup', 'Setup', plural(steps.length, 'step') + ' left');
@@ -42,6 +43,7 @@
     if (blocked.length) add(4, 'blocked', plural(blocked.length, 'blocked domain'), blocked.map((b) => b.domain).join(', '), { tab: 'network' });
     if (busy) add(4, 'install', 'Package installation', 'Installing…');
     if (s.updateDue) add(4, 'update', 'Image updates', s.updateDue, { tab: 'image' });
+    if (s.toolsDue) add(4, 'tools', 'Windows tools', s.toolsDue, { tab: 'windows' });
     return out.sort((a, b) => a.level - b.level);
   }
   const urgent = (items) => items.filter((t) => t.level < 4);

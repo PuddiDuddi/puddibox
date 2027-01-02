@@ -6,8 +6,13 @@
   - The project folder is bind-mounted at /workspace.
   - With Python in the image, or an existing .venv, /workspace/.venv is overlaid with a
     per-project volume: the agent never sees or touches your Windows .venv.
+  - Folders with packages and build output (node_modules, target, ...; table in lib\isolated.json) are overlaid
+    with a volume each: what the agent installs or builds is not what npm, VS Code or a build run on Windows.
+  - Environment files (.env, .env.*, .envrc) look empty in the sandbox, except examples such as
+    .env.example. -SetEnvFiles show turns this off for a project.
   - .git, .vscode and the settings folder of the agent (.claude, .codex) are mounted read-only:
-    git config, VS Code tasks and agent hooks run on your host.
+    git config, VS Code tasks and agent hooks run on your host. So does a folder of the project in which
+    git looks for hooks (core.hooksPath, for example .husky).
     Without a .git folder, or with a .git file (worktree, submodule), the launcher refuses to
     start unless you pass -GitWritable.
   - Network: the agent sits on an internal network with no route out. The only exit is a squid
@@ -22,7 +27,8 @@
     command. The launcher runs each request in a disposable Windows Sandbox without network.
     The agent never reaches wsb.exe. See AGENTS.md, section "Windows Sandbox".
   - After the session the launcher checks for new or changed files that Windows tools execute or
-    trust (a nested .git, .vscode, .bat, links, ...) and lists them. If the session was killed,
+    trust (a nested .git, .vscode, .bat, .vsix, links, ...) and for changes in files that git ignores, and
+    lists them. If the session was killed,
     the list is shown at the next start for the same project. With -BriefCheck (used by the
     VS Code extension) it prints only their number, because the Queue shows them.
 
@@ -47,6 +53,9 @@
   .\claude-box.ps1 -RootShell                    # root terminal with internet in the running sandbox
   .\claude-box.ps1 -Shell                        # during a session: a second shell in the running sandbox
   .\claude-box.ps1 -SetWebTools on               # allow the web tools of the API provider for this project
+  .\claude-box.ps1 -SetEnvFiles show             # the agent can read the .env files of this project; hide = back to the default
+  .\claude-box.ps1 -SetIsolated 'dist|out/app'   # more folders with a volume of their own; none = clear the list
+  .\claude-box.ps1 -ResetDependencies            # delete the volumes with packages and build output; conversations stay
   .\claude-box.ps1 -WinTools Add -ToolId astral-sh.uv   # tool for Windows Sandbox from winget; also List, Search, Info, Updates, Remove
   .\claude-box.ps1 -Timing                       # print the time of each start step
   .\claude-box.ps1 -TestWindowsSandbox [-WindowsSandbox Gui]   # start a sandbox, run ver, stop it
@@ -77,6 +86,12 @@ param(
     # Web search, web fetch and other tools that run at the API provider, for this project.
     [ValidateSet('', 'on', 'off')]
     [string]$SetWebTools = '',
+    # Whether the sandbox sees the content of .env files of this project.
+    [ValidateSet('', 'show', 'hide')]
+    [string]$SetEnvFiles = '',
+    # More folders with a volume of their own, separated by |. Empty or "none" clears the list.
+    [string]$SetIsolated = '',
+    [switch]$ResetDependencies,
     [switch]$Status,
     [switch]$Json,
     [ValidateSet('None', 'Headless', 'Gui')]
@@ -101,6 +116,8 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'lib\settings.ps1')
 . (Join-Path $PSScriptRoot 'lib\providers.ps1')
 . (Join-Path $PSScriptRoot 'lib\cleanup.ps1')
+. (Join-Path $PSScriptRoot 'lib\ignored.ps1')
+. (Join-Path $PSScriptRoot 'lib\mounts.ps1')
 $DataDir = Get-DataDir
 $Agent = Get-Provider $Provider
 
@@ -117,6 +134,15 @@ function Write-Timing([string]$Step) {
 # Windows Terminal closes a window by itself only after exit code 0; after any other code it stays
 # and asks for Ctrl+D. With -Pause the user has already seen the result, so the code is 0 there.
 # The VS Code terminal closes after any code, and the extension reads the code (vscext/src/keys.ts).
+# A window that only waits for Enter must not stop the next session.
+$StartLock = $null
+function Exit-StartLock {
+    if (-not $script:StartLock) { return }
+    try { $script:StartLock.ReleaseMutex() } catch { }
+    $script:StartLock.Dispose()
+    $script:StartLock = $null
+}
+
 function Exit-Launcher([int]$Code) {
     if ($Pause -and $env:TERM_PROGRAM -ne 'vscode') { exit 0 }
     exit $Code
@@ -124,6 +150,7 @@ function Exit-Launcher([int]$Code) {
 
 # In a separate window (-Pause) keep errors and the findings readable before the window closes.
 trap {
+    Exit-StartLock
     if ($Pause) {
         Write-Host "ERROR: $_" -ForegroundColor Red
         [void](Read-Host "Press Enter to close")
@@ -145,16 +172,22 @@ $ReviewPattern = '(?ix)
     (^|/)\.git(/|$)
   | (^|/)\.(vscode|AGENT_FOLDERS|idea|devcontainer)(/|$)
   | (^|/)\.(mcp|devcontainer)\.json$
+  | (^|/)\.husky(/|$)
   | ^\.venv$
   | \.code-workspace$
   | (^|/)\.env[^/]*$
   | (^|/)(sitecustomize|usercustomize)\.py$
-  | \.(pth|pyc|pyo|bat|cmd|com|exe|dll|scr|msi|lnk|ps1|psm1|vbs|wsf|hta)$
+  | \.(pth|pyc|pyo|bat|cmd|com|exe|dll|scr|msi|lnk|ps1|psm1|vbs|wsf|hta|vsix)$
 '.Replace('AGENT_FOLDERS', $AgentFolders)
 
 # Why a path is in the review: one sentence for the user. Order matters (most specific first).
 function Get-ReviewReason([string]$Path, [string]$Value) {
     if ($Value -like 'link*') { return 'Link. On Windows it can point outside the project.' }
+    if ($Value -like 'mounted*') { return 'This folder was replaced during the session, by you or by the agent. Its content is not from your own installation or build.' }
+    if ($Value -like 'hidden*') { return 'Git and the Explorer cannot open files here (a path over 260 characters, or an odd name), so no diff shows them. Other programs can still run them.' }
+    if ($Value -eq 'unread') { return 'This folder can no longer be read, so it is not known what is in it.' }
+    if ($Value -like 'hook*' -and $Path -notmatch '(?i)hook|(^|/)\.husky/') { return 'Git on Windows runs or reads this file (a setting in .git/config).' }
+    if ($Value -like 'hook*' -or $Path -match '(^|/)\.husky(/|$)') { return 'Git hooks. Windows git runs them at a commit.' }
     if ($Path -match '^\.git/') { return 'Git settings or hooks. Windows git runs them.' }
     if ($Path -match '(^|/)\.git(/|$)') { return 'Nested git repository. Windows git and VS Code run commands from its config.' }
     if ($Path -match '(^|/)\.vscode(/|$)|\.code-workspace$') { return 'VS Code settings or tasks. VS Code runs them on Windows.' }
@@ -165,13 +198,14 @@ function Get-ReviewReason([string]$Path, [string]$Value) {
     if ($Path -eq '.venv') { return 'New Python environment. VS Code can start programs from it on Windows.' }
     if ($Path -match '(^|/)\.env[^/]*$') { return 'Environment file. The Python extension loads it for runs and tests (PYTHONSTARTUP, PYTHONPATH).' }
     if ($Path -match '\.pth$|(^|/)(sitecustomize|usercustomize)\.py$') { return 'Python runs this at every start.' }
+    if ($Path -match '\.vsix$') { return 'VS Code extension. Once installed, it runs on Windows without limits.' }
     if ($Path -match '\.py[co]$') { return 'Compiled Python. The sandbox writes none, so the agent made it on purpose.' }
     return 'Program or script that Windows can run.'
 }
 
 # Entries of an older snapshot that the current rules no longer watch are ignored.
 function Test-ReviewEntry([string]$Path, [string]$Value) {
-    return ($Value -like 'link*') -or ($Path -match $ReviewPattern) -or ($Path -match '^\.git/(config|commondir|hooks|info)')
+    return ($Value -match '^(link|mounted |hook |hidden |unread$)') -or ($Path -match $ReviewPattern) -or ($Path -match '^\.git/(config|commondir|hooks|info)')
 }
 
 # Windows PowerShell 5.1 turns redirected stderr lines of a native command into errors, and
@@ -226,41 +260,76 @@ function Wait-ContainerReady([hashtable[]]$Items, [int]$TimeoutSec) {
 # .NET instead of Get-FileHash: that cmdlet is missing when powershell.exe inherits the
 # module path of pwsh (for example when VS Code or pwsh starts it).
 function Get-Sha256([string]$File) {
-    try {
-        $stream = [IO.File]::OpenRead($File)
-        try { return [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($stream)) }
-        finally { $stream.Dispose() }
-    } catch {
-        return 'unreadable'
-    }
+    Initialize-FileScan
+    return [PuddiboxFiles]::Sha($File)
 }
 
-function Get-ReviewSnapshot([string]$Root) {
+function Test-InFolder([string]$Path, [string[]]$Folders) {
+    foreach ($f in $Folders) { if ($Path.StartsWith("$f/", [StringComparison]::OrdinalIgnoreCase)) { return $true } }
+    return $false
+}
+
+# Mounted: the folders that had a volume over them. The agent could not write into them, so they are not
+# walked. But it can rename the folder above and make a new one, so the time of creation is kept.
+# Hooks: folders with Git hooks or programs of Git, separated by |; every file in them counts.
+# Files that git and most programs cannot open (a path over 260 characters, a name that ends in a dot or a space)
+# are in no diff and no list of git. So each folder with such files counts, whatever the files are.
+function Get-ReviewSnapshot([string]$Root, [string[]]$Mounted = @(), [string]$Hooks = '') {
     $snap = @{}
-    # Root-level folders that are not walked: the host venv (hidden from the agent), the
-    # read-only .git (handled below) and node_modules (size).
-    $prune = @('.venv', '.git', 'node_modules')
+    # Root-level folders that are not walked: the host venv (hidden from the agent) and the
+    # read-only .git (handled below).
+    $prune = @('.venv', '.git')
+    Initialize-FileScan
+    $hookFolders = @($Hooks.Split('|') | Where-Object { $_ })
+    $top = $Root.TrimEnd('\')
+    $hidden = @{}; $room = 500MB
     $stack = New-Object System.Collections.Stack
-    $stack.Push('')
+    # The folder, and the first part of its path with an odd name.
+    $stack.Push(@('', ''))
     while ($stack.Count -gt 0) {
-        $rel = $stack.Pop()
-        $dir = if ($rel) { Join-Path $Root $rel } else { $Root }
-        foreach ($item in @(Get-ChildItem -LiteralPath $dir -Force -ErrorAction SilentlyContinue)) {
+        $rel, $odd = $stack.Pop()
+        $dir = if ($rel) { "$top\$($rel.Replace('/', '\'))" } else { $top }
+        try { $items = [PuddiboxFiles]::List($dir) } catch { $snap[$(if ($rel) { $rel } else { '.' })] = 'unread'; continue }
+        foreach ($item in $items) {
             $r = if ($rel) { "$rel/$($item.Name)" } else { $item.Name }
+            $full = "$dir\$($item.Name)"
+            $oddHere = $(if ($odd) { $odd } elseif ([PuddiboxFiles]::OddName($item.Name)) { $r } else { '' })
             if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
                 # Links can point outside the project on Windows; record all of them, do not follow.
-                $snap[$r] = "link -> $($item.Target)"
+                $target = $(try { (Get-Item -LiteralPath $full -Force -ErrorAction Stop).Target } catch { '(not readable)' })
+                $snap[$r] = "link -> $target"
                 continue
             }
-            if ($item.PSIsContainer) {
+            $isFolder = [bool]($item.Attributes -band [IO.FileAttributes]::Directory)
+            $key = $(if ($oddHere) { $oddHere } elseif (-not $isFolder -and $full.Length -ge 260) { $(if ($rel) { $rel } else { $r }) } else { '' })
+            if ($key) {
+                if (-not $hidden.ContainsKey($key)) { $hidden[$key] = New-Object Collections.Generic.List[string] }
+                $state = $(if ($isFolder) { 'dir' } elseif ($item.Size -gt 5MB -or $item.Size -gt $room) { "$($item.Size) $($item.Written)" } else { $room -= $item.Size; [PuddiboxFiles]::Sha($full) })
+                $hidden[$key].Add("$r $state")
+            }
+            if ($isFolder) {
                 if ($r -eq '.venv') { $snap[$r] = 'dir' }
                 if (-not $rel -and $prune -contains $item.Name) { continue }
+                if ($Mounted -contains $r) {
+                    # Ticks, as older launchers wrote them.
+                    $snap[$r] = "mounted $([DateTime]::FromFileTimeUtc($item.Created).Ticks)"
+                    continue
+                }
                 if ($r -match $ReviewPattern) { $snap[$r] = 'dir' }
-                $stack.Push($r)
+                $stack.Push(@($r, $oddHere))
+            } elseif ($oddHere) {
+                continue
+            } elseif ($hookFolders -and (Test-InFolder $r $hookFolders)) {
+                $snap[$r] = "hook $(Get-Sha256 $full)"
             } elseif ($r -match $ReviewPattern) {
-                $snap[$r] = Get-Sha256 $item.FullName
+                $snap[$r] = Get-Sha256 $full
             }
         }
+    }
+    foreach ($key in $hidden.Keys) {
+        $lines = $hidden[$key].ToArray()
+        [Array]::Sort($lines, [StringComparer]::Ordinal)
+        $snap[$key] = "hidden $([PuddiboxFiles]::ShaText($lines -join "`n"))"
     }
     # Root .git folder: only the parts git executes or trusts. A .git file was handled above.
     $git = Join-Path $Root '.git'
@@ -277,6 +346,18 @@ function Get-ReviewSnapshot([string]$Root) {
         }
     }
     return $snap
+}
+
+# A snapshot of an older launcher does not have what only the newer rules record. Nothing is known about those
+# files, so they are not findings.
+function Skip-NewRules([hashtable]$Before, [hashtable]$Now) {
+    foreach ($k in @($Now.Keys)) {
+        if (-not $Before.ContainsKey($k) -and $k -match '(^|/)\.husky(/|$)|\.vsix$|^node_modules/') { $Now.Remove($k) }
+    }
+}
+# The same for a snapshot without "?rules": it says nothing about files that git cannot open.
+function Skip-HiddenRules([hashtable]$Before, [hashtable]$Now) {
+    foreach ($k in @($Now.Keys)) { if (-not $Before.ContainsKey($k) -and $Now[$k] -match '^(hidden |unread$)') { $Now.Remove($k) } }
 }
 
 function Read-ReviewSnapshot([string]$File) {
@@ -341,11 +422,11 @@ public static class PuddiboxCred {
 }
 
 # Runs git in the project, only to read. Text goes in and out as UTF-8; paths never become arguments.
-function Invoke-GitRead([string]$Arguments, [string]$Text) {
+function Invoke-GitRead([string]$Arguments, [string]$Text, [int[]]$Ok = @(0, 1)) {
     $exe = (Get-Command git -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
     $info = New-Object System.Diagnostics.ProcessStartInfo
     $info.FileName = $exe
-    $info.Arguments = '-c core.fsmonitor=false -c core.quotePath=false -C "' + $Project.Replace('\', '/') + '" ' + $Arguments
+    $info.Arguments = '-c core.fsmonitor=false -c core.quotePath=false -c core.longpaths=true -C "' + $Project.Replace('\', '/') + '" ' + $Arguments
     $info.WorkingDirectory = [IO.Path]::GetTempPath()
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
@@ -360,16 +441,16 @@ function Invoke-GitRead([string]$Arguments, [string]$Text) {
         $git.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
         $git.StandardInput.Close()
         if (-not $git.WaitForExit(60000)) { $git.Kill(); throw 'git did not answer' }
-        # check-ignore: 1 = nothing is ignored
-        if ($git.ExitCode -notin 0, 1) { throw "git failed: $($err.Result.Trim())" }
+        # check-ignore: 1 = nothing is ignored; config: 1 = not set
+        if ($git.ExitCode -notin $Ok) { throw "git failed: $($err.Result.Trim())" }
         return $out.Result
     } finally { $git.Dispose() }
 }
 
 # Whether a file is the blob of a commit: byte for byte, or a text file with Windows line ends.
 function Test-GitBlob([string]$File, [string]$Blob) {
-    if ((Get-Item -LiteralPath $File -Force).Length -gt 64MB) { return $false }
-    $bytes = [IO.File]::ReadAllBytes($File)
+    if ($File.Length -lt 260 -and (Get-Item -LiteralPath $File -Force).Length -gt 64MB) { return $false }
+    $bytes = [PuddiboxFiles]::ReadAll($File)
     $sha = $(if ($Blob.Length -eq 64) { [Security.Cryptography.SHA256]::Create() } else { [Security.Cryptography.SHA1]::Create() })
     try {
         $versions = @(, $bytes)
@@ -396,7 +477,7 @@ function Select-ReviewOpen([object[]]$Changes, [hashtable]$After) {
     $nested = @($After.Keys | Where-Object { $_ -match '^(.+/)\.git$' } | ForEach-Object { $_.Substring(0, $_.Length - 4) })
     $plain = @($Changes | Where-Object {
         $p = $_.path
-        $After[$p] -notmatch '^(dir$|link)' -and $p -notmatch '(^|/)\.git(/|$)|[\x00-\x1f]' -and -not ($nested | Where-Object { $p.StartsWith($_) })
+        $After[$p] -notmatch '^(dir$|link|mounted |hidden |unread$)' -and $p -notmatch '(^|/)\.git(/|$)|[\x00-\x1f]' -and -not ($nested | Where-Object { $p.StartsWith($_) })
     })
     if (-not $plain) { return $Changes }
     # The first line is a dummy: .NET can put a byte order mark in front of it.
@@ -425,10 +506,13 @@ function Select-ReviewOpen([object[]]$Changes, [hashtable]$After) {
 # Removed entries are not reported: deleting a hook or a link cannot make Windows run anything.
 # GitReadOnly: the agent could not write .git in that session.
 # Brief: one line instead of the list. Not with a writable .git or when git failed: VS Code runs git too, so
-# the user must know before going back to it. ReviewListed tells whether the list was printed.
-function Show-ReviewReport([hashtable]$Before, [hashtable]$After, [string]$Title, [bool]$GitReadOnly, [bool]$Brief) {
+# the user must know before going back to it. ReviewListed tells whether the list was printed,
+# ReviewIncomplete why the check is not complete ('' when it is). Then "nothing found" must not look like "nothing changed".
+# Ignored: reads the changes in files that Git ignores (Compare-IgnoredFiles), or $null when they are not compared.
+function Show-ReviewReport([hashtable]$Before, [hashtable]$After, [string]$Title, [bool]$GitReadOnly, [bool]$Brief, [scriptblock]$Ignored = $null) {
     $script:ReviewCommitted = 0
     $script:ReviewListed = $false
+    $script:ReviewIncomplete = ''
     $gitFailed = $false
     $changes = @(foreach ($k in (@($Before.Keys) + @($After.Keys) | Sort-Object -Unique)) {
         if (-not $After.ContainsKey($k) -or -not (Test-ReviewEntry $k $After[$k])) { continue }
@@ -453,8 +537,21 @@ function Show-ReviewReport([hashtable]$Before, [hashtable]$After, [string]$Title
     # A new folder (a nested .git) is one alert, not one per file inside it.
     $newDirs = @($changes | Where-Object { $_.change -eq 'added' -and $After[$_.path] -eq 'dir' } | ForEach-Object { "$($_.path)/" })
     $changes = @($changes | Where-Object { $p = $_.path; -not ($newDirs | Where-Object { $p.StartsWith($_) }) })
+    $notCompared = $false
+    if ($Ignored) {
+        try {
+            $changes += @(& $Ignored)
+            if ([PuddiboxFiles]::Weak) { Write-Host "Check: $([PuddiboxFiles]::Weak) ignored file(s) were compared only by size and date, because they are large or were not readable." }
+        } catch {
+            $notCompared = $true
+            $script:ReviewIncomplete = "Changes in files that Git ignores are not known: $_" -replace '[\x00-\x1f]+', ' '
+            if ($script:ReviewIncomplete.Length -gt 300) { $script:ReviewIncomplete = $script:ReviewIncomplete.Substring(0, 300) }
+            Write-Warning "CHECK NOT COMPLETE: changes in files that Git ignores (build output, downloaded packages) are not known. $_"
+        }
+    }
     if (-not $changes) {
-        Write-Host "Check: no new files that Windows would run without you reading them."
+        if ($notCompared) { Write-Host "Check: nothing found in the other files." }
+        else { Write-Host "Check: no new files that Windows would run without you reading them." }
         return
     }
     if ($Brief -and $GitReadOnly -and -not $gitFailed) {
@@ -482,6 +579,7 @@ function Save-LastReview([string]$File, [string]$Kind, [object[]]$Changes, [int]
         kind     = $Kind
         exitCode = $ExitCode
         committed = $script:ReviewCommitted
+        incomplete = "$script:ReviewIncomplete"
         changes  = @($Changes)
     } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $File -Encoding UTF8
 }
@@ -574,6 +672,7 @@ if (-not $Status -and (Test-Path -LiteralPath $OldStateDir)) {
 }
 $PendingReview = Join-Path $StateDir "$Id.review.json"
 $LastReview = Join-Path $StateDir "$Id.last-review.json"
+$IgnoredFile = Join-Path $StateDir "$Id.ignored.bin"
 
 # Choice of the user for this project. In the data folder, where the agent cannot write it.
 # Anything but a clear "true" means blocked.
@@ -588,6 +687,44 @@ if ($SetWebTools) {
     New-Item -ItemType Directory -Force -Path $StateDir | Out-Null
     [ordered]@{ webTools = ($SetWebTools -eq 'on') } | ConvertTo-Json -Compress | Set-Content -LiteralPath $WebToolsFile -Encoding UTF8
     Write-Host "Web tools of the API provider for ${Project}: $($SetWebTools.ToLowerInvariant()). This applies from the next session start."
+    if ($Pause) { [void](Read-Host 'Press Enter to close') }
+    exit 0
+}
+
+# The same for the content of .env files: anything but a clear "true" means hidden.
+$EnvFilesFile = Join-Path $StateDir "$Id.envfiles.json"
+function Get-ShowEnvFiles {
+    try { return (Get-Content -Raw -LiteralPath $EnvFilesFile -ErrorAction Stop | ConvertFrom-Json).show -eq $true }
+    catch { return $false }
+}
+if ($SetEnvFiles) {
+    if ($Status) { throw "Use -SetEnvFiles or -Status, not both." }
+    New-Item -ItemType Directory -Force -Path $StateDir | Out-Null
+    [ordered]@{ show = ($SetEnvFiles -eq 'show') } | ConvertTo-Json -Compress | Set-Content -LiteralPath $EnvFilesFile -Encoding UTF8
+    Write-Host "Environment files (.env) of ${Project}: $(if ($SetEnvFiles -eq 'show') { 'the agent can read them' } else { 'hidden from the agent' }). This applies from the next session start."
+    if ($Pause) { [void](Read-Host 'Press Enter to close') }
+    exit 0
+}
+
+# Folders with a volume of their own: those that the user added, and the volumes made so far.
+$IsolatedExtraFile = Join-Path $StateDir "$Id.isolated.json"
+$IsolatedListFile = Join-Path $StateDir "$Id.isolated-volumes.json"
+if ($PSBoundParameters.ContainsKey('SetIsolated')) {
+    if ($Status) { throw "Use -SetIsolated or -Status, not both." }
+    $extra = @()
+    if ($SetIsolated -ne 'none') {
+        foreach ($p in $SetIsolated.Split('|')) {
+            $p = $p.Trim().Replace('\', '/').TrimEnd('/') -replace '^(\./)+', ''
+            if (-not $p) { continue }
+            $why = Test-IsolatedPath $p $AgentFolders
+            if ($why) { throw "-SetIsolated: '$p' is not possible, $why. Nothing was changed." }
+            if ($extra -notcontains $p) { $extra += $p }
+        }
+    }
+    if ($extra.Count -gt 100) { throw "-SetIsolated takes up to 100 folders. Nothing was changed." }
+    New-Item -ItemType Directory -Force -Path $StateDir | Out-Null
+    [ordered]@{ extra = $extra } | ConvertTo-Json -Compress | Set-Content -LiteralPath $IsolatedExtraFile -Encoding UTF8
+    Write-Host "Added folders that are separate from Windows in ${Project}: $(if ($extra) { $extra -join ', ' } else { 'none' }). This applies from the next session start."
     if ($Pause) { [void](Read-Host 'Press Enter to close') }
     exit 0
 }
@@ -614,7 +751,9 @@ if ($Status) {
         id            = $Id
         containers    = [ordered]@{ agent = $AgentName; apiProxy = $ApiName; egressProxy = $ProxyName }
         network       = $NetName
-        volumes       = [ordered]@{ config = $ConfigVolume; venv = $VenvVol; uvCache = $UvCacheVol }
+        volumes       = [ordered]@{ config = $ConfigVolume; venv = $VenvVol; uvCache = $UvCacheVol
+            isolated = [string[]]@(Read-IsolatedList $IsolatedListFile | ForEach-Object { $_.volume }) }
+        isolatedExtra = [string[]]@(Read-IsolatedExtra $IsolatedExtraFile $AgentFolders)
         tokenStored   = $stored
         provider      = $Agent.id
         providers     = @(Get-Providers | ForEach-Object {
@@ -626,8 +765,9 @@ if ($Status) {
         images        = [ordered]@{ agent = $Image; egressProxy = $ProxyImage; apiProxy = $ApiProxyImage }
         lastReview    = $last
         # What this launcher can do, so that the extension never passes an unknown parameter.
-        features      = @('gui', 'windowsSandboxAsk', 'install', 'winTools', 'providers', 'webTools', 'attachShell', 'briefCheck', 'cleanCache')
+        features      = @('gui', 'windowsSandboxAsk', 'install', 'winTools', 'providers', 'webTools', 'attachShell', 'briefCheck', 'cleanCache', 'envFiles', 'isolated', 'resetDependencies')
         webTools      = [bool](Get-WebTools)
+        envFiles      = $(if (Get-ShowEnvFiles) { 'shown' } else { 'hidden' })
         stateDir      = (Join-Path $StateDir $Id)
         windowsSandbox = [ordered]@{
             wsbAvailable = [bool](Get-WsbExe)
@@ -645,10 +785,12 @@ if ($Status) {
         Write-Host "API proxy:      $ApiName"
         Write-Host "Egress proxy:   $ProxyName"
         Write-Host "Network:        $NetName"
-        Write-Host "Volumes:        $ConfigVolume, $VenvVol, $UvCacheVol"
+        Write-Host "Volumes:        $((@($ConfigVolume, $VenvVol, $UvCacheVol) + $info.volumes.isolated) -join ', ')"
         Write-Host "Agent program:  $($Agent.name)"
         Write-Host "Token stored:   $stored"
         Write-Host "Web tools:      $(if ($info.webTools) { 'allowed' } else { 'blocked' })"
+        Write-Host ".env files:     $($info.envFiles)"
+        if ($info.isolatedExtra) { Write-Host "Added folders:  $($info.isolatedExtra -join ', ')" }
         Write-Host "Check pending:  $($info.reviewPending)"
         if ($last) { Write-Host "Last check:     $($last.at), $(@($last.changes).Count) change(s)" }
         Write-Host "Images:         $Image, $ProxyImage, $ApiProxyImage"
@@ -656,6 +798,17 @@ if ($Status) {
         Write-Host "Windows Sandbox: available=$($w.wsbAvailable), running=$($w.running), lock held by: $(if ($w.lockHeldBy) { $w.lockHeldBy } else { '-' })"
     }
     exit 0
+}
+
+# ---- Delete the volumes with packages and build output ------------------------------------
+#
+# A bad package would come back from the cache of uv, so that goes too. The volume with the settings and the
+# conversations of the agent stays.
+
+if ($ResetDependencies) {
+    $rc = Reset-Dependencies $AgentName @($VenvVol, $UvCacheVol) $IsolatedListFile
+    if ($Pause) { [void](Read-Host 'Press Enter to close') }
+    exit $rc
 }
 
 # ---- A second shell in the running sandbox ------------------------------------------------
@@ -766,6 +919,12 @@ if (Invoke-WslcQuiet container inspect $AgentName) {
     }
 }
 
+# The container shows up only at the end of the start. Until then a second start would remove the proxies of the
+# first one and replace its list for the check. Windows frees the lock when this process ends, also a killed one.
+$StartLock = New-Object Threading.Mutex($false, "Local\puddibox-session-$Id")
+try { $lockIsMine = $StartLock.WaitOne(0) } catch [Threading.AbandonedMutexException] { $lockIsMine = $true }
+if (-not $lockIsMine) { $StartLock.Dispose(); $StartLock = $null; throw 'Another window is starting or ending a sandbox for this project. Wait until it is done.' }
+
 # ---- Prerequisites -----------------------------------------------------------------------
 
 if ((Get-WslcOutput network create '--help') -notmatch '--internal') {
@@ -818,6 +977,13 @@ if ($LabelImage -ne 'custom') {
 if ($ImageInfo -and @($ImageInfo.agents | ForEach-Object { $_.id }) -cnotcontains $Agent.id) {
     throw "$($Agent.name) is not in the image '$LabelImage' yet. Rebuild the images (Rebuild in VS Code, or .\Build-ClaudeSandbox.ps1)."
 }
+# An older image does not check the volumes, and the agent could not write to them. See agent\image-info.
+$NeedChecks = 3
+if (-not $ImageInfo) {
+    Write-Warning "It is not known what is in the image '$Image'. If it is older than this launcher, folders with packages may not work and are not checked. Run .\Build-ClaudeSandbox.ps1."
+} elseif (($ImageInfo.checks -as [int]) -lt $NeedChecks) {
+    throw "The image '$LabelImage' is older than this launcher and does not have its start checks. Rebuild the images (Rebuild in VS Code, or .\Build-ClaudeSandbox.ps1$(if ($LabelImage -ne 'local') { " -Images $LabelImage" }))."
+}
 
 Write-Timing 'image check'
 
@@ -841,11 +1007,11 @@ $UseVenv = (Test-Path -LiteralPath (Join-Path $Project '.venv')) -or -not $Image
     @($ImageInfo.languages | ForEach-Object { $_.name }) -contains 'Python'
 $mountDirs = @('.vscode')
 if ($UseVenv) { $mountDirs += '.venv' }
-# Settings folders of agents: the one of this agent always, those of others when they are there.
+# Settings folders of all known agents, also those that are missing: the agent could make one with hooks for another
+# agent on Windows.
 $agentDirs = @()
 if (-not $ClaudeDirWritable) {
-    $agentDirs = @(Get-Providers | Where-Object { $_.id -eq $Agent.id -or (Test-Path -LiteralPath (Join-Path $Project $_.projectDir) -PathType Container) } |
-        ForEach-Object { $_.projectDir })
+    $agentDirs = @(Get-Providers | ForEach-Object { $_.projectDir })
     $mountDirs += $agentDirs
 }
 foreach ($d in $mountDirs) {
@@ -878,12 +1044,21 @@ if ($TokenMode) { $NoProxy += ",$ApiName" }
 
 New-Item -ItemType Directory -Force -Path $StateDir | Out-Null
 $leftoverChanges = @()
+$leftoverIncomplete = ''
 if (Test-Path -LiteralPath $PendingReview) {
     $old = Read-ReviewSnapshot $PendingReview
-    $leftoverChanges = @(Show-ReviewReport $old (Get-ReviewSnapshot $Project) `
+    # What was mounted in that session, not in this one.
+    $oldMounted = @("$($old['?isolated'])".Split('|') | Where-Object { $_ })
+    $now = Get-ReviewSnapshot $Project $oldMounted "$($old['?hooks'])"
+    if (-not $old.ContainsKey('?isolated')) { Skip-NewRules $old $now }
+    if (-not $old.ContainsKey('?rules')) { Skip-HiddenRules $old $now }
+    $oldSkip = $oldMounted + @("$($old['?venv'])" | Where-Object { $_ })
+    $oldStamp = "$($old['?ignored'])"
+    $leftoverChanges = @(Show-ReviewReport $old $now `
         "The previous session ended without a check. Changes since its start (your own edits included):" `
-        ($old['?git'] -eq 'read-only' -and $gitReadOnly))
+        ($old['?git'] -eq 'read-only' -and $gitReadOnly) $false $(if ($gitReadOnly) { { Compare-IgnoredFiles $Project $oldSkip $IgnoredFile $oldStamp } }))
     Save-LastReview $LastReview 'leftover' $leftoverChanges -1
+    $leftoverIncomplete = $script:ReviewIncomplete
 }
 
 # ---- Clean up leftovers from a session that was killed without teardown --------------------
@@ -911,9 +1086,72 @@ function Get-PuddiboxLabel([string]$Role) {
              '--label', "puddibox.mode=$LabelMode", '--label', "puddibox.auth=$LabelAuth")
 }
 
+# ---- Folders with a volume, hooks and .env ------------------------------------------------
+# After the check of a killed session, which must see the folders as that session left them.
+
+$tracked = Get-TrackedFolders $Project
+$ignoredFolders = @(if (Test-Path -LiteralPath $gitDir) { try { Get-GitList '-o -i --exclude-standard --directory' | ForEach-Object { $_ } } catch { throw "Refusing to start: Git could not list the ignored folders. $_" } })
+# About 14000 characters stay for the rest of the command line, which Windows limits to 32767.
+$room = 14000 - $AgentArgs.Length
+$MountPlan = Get-MountPlan $Project $tracked $ignoredFolders @(Read-IsolatedExtra $IsolatedExtraFile $AgentFolders) $room
+if ($MountPlan.unread) { Write-Warning "$($MountPlan.unread.Count) folder(s) could not be read, for example $($MountPlan.unread[0]). What is in them is not protected." }
+$HookFolder = ''
+# Folders and files that only Windows may change: programs and settings files of Git, and the .git of repositories inside.
+$GitPrograms = @(); $ReadOnlyFolders = @(); $ReadOnlyFiles = @()
+if ($gitReadOnly) {
+    $covered = $MountPlan.folders + $agentDirs + @('.vscode') + @(if ($UseVenv) { '.venv' })
+    $HookFolder = Get-HookFolder $Project $covered
+    $programs = Get-GitProgramPaths $Project ($covered + @($HookFolder | Where-Object { $_ }))
+    $GitPrograms = @($programs.folders)
+    $ReadOnlyFolders = @(@($HookFolder) + $GitPrograms | Where-Object { $_ })
+    $ReadOnlyFiles = @($programs.files)
+    $chars = 0; $left = 0
+    foreach ($g in @($MountPlan.gitFolders) + @($MountPlan.gitFiles)) {
+        if (Test-Under $g ($MountPlan.folders + $ReadOnlyFolders)) { continue }
+        $chars += 3 * $g.Length + $Project.Length + 20
+        if ($chars -gt 4000) { $left++; continue }
+        if ($MountPlan.gitFolders -contains $g) { $ReadOnlyFolders += $g } else { $ReadOnlyFiles += $g }
+    }
+    if ($left) { Write-Warning "$left repositories inside the project are over the limit: the agent can change their .git. The check after the session reports it. Do not run Git in them before." }
+}
+foreach ($d in @($HookFolder) + $MountPlan.folders) {
+    if (-not $d) { continue }
+    $p = Join-Path $Project $d.Replace('/', '\')
+    if (-not (Test-Path -LiteralPath $p)) { New-Item -ItemType Directory -Path $p | Out-Null }
+}
+$IsolatedMounts = @($MountPlan.folders | ForEach-Object { [pscustomobject]@{ path = $_; volume = (Get-IsolatedVolume $Id $_) } })
+Add-IsolatedList $IsolatedListFile $IsolatedMounts
+Save-ProjectInfo (Join-Path $StateDir "$Id.project.json") $Project
+function Get-Some([string[]]$List) { return "$(@($List | Select-Object -First 5) -join ', ')$(if ($List.Count -gt 5) { ', ...' })" }
+if ($MountPlan.skipped) { Write-Warning "$($MountPlan.skipped.Count) folder(s) with packages or build output are over the limit and stay shared with Windows. The check after the session covers them: $(Get-Some $MountPlan.skipped)" }
+$shared = @($MountPlan.tracked) + @($MountPlan.linked)
+if ($shared) { Write-Host "Shared with Windows, because Git tracks files in them or they are links: $(Get-Some $shared)" }
+
+$HiddenEnv = @(if (-not (Get-ShowEnvFiles)) { $MountPlan.envFiles })
+if ($WsbCfg) { $WsbCfg.HiddenEnv = $HiddenEnv }
+$EmptyFile = Join-Path $StateDir 'empty-env'
+if ($HiddenEnv) {
+    $chars = 0
+    foreach ($f in $HiddenEnv) { $chars += 2 * $f.Length + $EmptyFile.Length + 25 }
+    if ($chars -gt 5000) { throw "This project has $($HiddenEnv.Count) environment files, too many to hide. Move them, or let the agent read them: claude-box.ps1 -SetEnvFiles show" }
+    if (-not (Test-Path -LiteralPath $EmptyFile) -or (Get-Item -LiteralPath $EmptyFile).Length) { [IO.File]::WriteAllBytes($EmptyFile, (New-Object byte[] 0)) }
+}
+Write-Timing 'folders + .env'
+
 # ---- Start -------------------------------------------------------------------------------
 
-$before = Get-ReviewSnapshot $Project
+$IsolatedFolders = @($MountPlan.folders)
+$WatchedFolders = @(@($HookFolder) + $GitPrograms | Where-Object { $_ }) -join '|'
+$before = Get-ReviewSnapshot $Project $IsolatedFolders $WatchedFolders
+$before['?rules'] = '2'
+$before['?isolated'] = $IsolatedFolders -join '|'
+$before['?hooks'] = $WatchedFolders
+$before['?venv'] = $(if ($UseVenv) { '.venv' } else { '' })
+# With a writable .git the agent could make Git run something, so Git is not asked after such a session.
+$IgnoredSkip = $IsolatedFolders + @(if ($UseVenv) { '.venv' })
+$IgnoredStamp = $(if ($gitReadOnly) { Save-IgnoredFiles $Project $IgnoredSkip $IgnoredFile } else { '' })
+$before['?ignored'] = $IgnoredStamp
+if (-not $gitReadOnly) { Write-Warning 'With -GitWritable, changes in files that Git ignores are not checked after the session.' }
 # "?" cannot be in a file name. The next start reads this if the session ends without a check.
 $before['?git'] = $(if ($gitReadOnly) { 'read-only' } else { 'writable' })
 $before | ConvertTo-Json -Depth 2 | Set-Content -LiteralPath $PendingReview -Encoding UTF8
@@ -969,6 +1207,11 @@ try {
         Write-Host "Web tools of $($Agent.vendor): $(if ($WebTools) { 'allowed, they can reach any address' } else { 'blocked' })"
     }
     else { Write-Host "Shell without an API: no key for $($Agent.name) is stored" }
+    if ($IsolatedMounts) { Write-Host "Separate from Windows: $($IsolatedMounts.Count) folder(s) with packages or build output" }
+    if ($HookFolder) { Write-Host "Read-only, because Git runs hooks from it: $HookFolder" }
+    if ($GitPrograms) { Write-Host "Read-only, because Git runs or reads files in it: $($GitPrograms -join ', ')" }
+    if ($HiddenEnv) { Write-Host "Environment files: $($HiddenEnv.Count) hidden, they look empty to the agent (-SetEnvFiles show changes it)" }
+    elseif ($MountPlan.envFiles) { Write-Host "Environment files: the agent can read $($MountPlan.envFiles.Count)" }
 
     $runArgs = @(
         '--rm', '-it',
@@ -989,12 +1232,19 @@ try {
         '-e', "PUDDIBOX_WEB_TOOLS=$(if ($WebTools) { '1' } else { '0' })",
         '-e', "PROJECT_DIRS_READONLY=$($agentDirs -join ' ')",
         '-e', "VENV_VOLUME=$(if ($UseVenv) { '1' } else { '0' })",
+        '-e', "ISOLATED_DIRS=$($IsolatedFolders -join '|')",
+        '-e', "HOOK_DIRS=$($ReadOnlyFolders -join '|')",
+        '-e', "READONLY_FILES=$($ReadOnlyFiles -join '|')",
+        '-e', "HIDDEN_ENV_FILES=$($HiddenEnv -join '|')",
         '-e', "API_HOSTS=$((Get-Providers | ForEach-Object { $_.apiHost }) -join ' ')",
         # Order matters: the project first, then the paths nested inside it.
         '-v', "${Project}:/workspace",
         '-v', "$(Join-Path $Project '.vscode'):/workspace/.vscode:ro"
     )
     if ($UseVenv) { $runArgs += @('-v', "${VenvVol}:/workspace/.venv", '-v', "${UvCacheVol}:/home/claude/.cache/uv") }
+    foreach ($d in $ReadOnlyFolders + $ReadOnlyFiles) { $runArgs += @('-v', "$(Join-Path $Project $d.Replace('/', '\')):/workspace/${d}:ro") }
+    foreach ($m in $IsolatedMounts) { $runArgs += @('-v', "$($m.volume):/workspace/$($m.path)") }
+    foreach ($f in $HiddenEnv) { $runArgs += @('-v', "${EmptyFile}:/workspace/${f}:ro") }
     if ($WsbCfg) {
         # Outside /workspace, so nothing shows up in diffs or in the post-session review.
         # The queue is writable (requests); the sandbox output is read-only for the agent.
@@ -1056,6 +1306,11 @@ try {
                 'The command waits for the user and prints the answer: committed, or notes on what to change; then make the changes and run ask-commit again. If you can run a shell command in the background, do that with --timeout 28800; otherwise give the call a timeout of 600000 ms. If it ends without an answer, the question stays open: say so and stop, and use ask-commit --wait when the user comes back.'
         }
         if (-not $WebTools) { $prompts += 'Web search and other tools that run at the API provider are off for this project. If you need them, the user can allow web tools for the project.' }
+        if ($IsolatedMounts) {
+            $prompts += 'Folders with packages and build output (the list, separated by |, is in the variable ISOLATED_DIRS) are volumes of the sandbox, separate from Windows, and stay for the next session. If one is empty, install or build again. Such a folder itself cannot be deleted or renamed, only its content.'
+            if ($WsbCfg) { $prompts += 'winrun does not get these folders in C:\work. Copy what you built for it to /run/winq/files, which is C:\files there.' }
+        }
+        if ($HiddenEnv) { $prompts += 'Environment files such as .env look empty here on purpose, because they can hold secrets. Do not look for their content in another way. If you need values, ask the user for test values; the user can also show the files to you with claude-box.ps1 -SetEnvFiles show.' }
         $addPrompt = $prompts -join ' '
         # Subcommands (claude mcp list) reject the option.
         $flag = $Agent.instructionsFlag
@@ -1079,8 +1334,12 @@ try {
     }
     Write-Timing 'ready to run agent'
 
+    $runWatch = [Diagnostics.Stopwatch]::StartNew()
     wslc run -e PUDDIBOX_INSTRUCTIONS @runArgs
     $exitCode = $LASTEXITCODE
+    if ($HiddenEnv -and $exitCode -ne 0 -and $runWatch.Elapsed.TotalSeconds -lt 20) {
+        Write-Host "If the error is about mounting a .env file, this wslc cannot hide them. claude-box.ps1 -SetEnvFiles show lets the agent read them instead." -ForegroundColor Yellow
+    }
 }
 finally {
     $ErrorActionPreference = 'Continue'
@@ -1094,19 +1353,27 @@ finally {
     $reviewChanges = @()
     $reviewFailed = $false
     try {
-        $reviewChanges = @(Show-ReviewReport $before (Get-ReviewSnapshot $Project) "This session created or changed files that Windows would run without you reading them:" $gitReadOnly ([bool]$BriefCheck))
+        $reviewChanges = @(Show-ReviewReport $before (Get-ReviewSnapshot $Project $IsolatedFolders $WatchedFolders) "This session created or changed files that Windows would run without you reading them:" $gitReadOnly ([bool]$BriefCheck) `
+            $(if ($gitReadOnly) { { Compare-IgnoredFiles $Project $IgnoredSkip $IgnoredFile $IgnoredStamp } }))
         Save-LastReview $LastReview 'session' $reviewChanges $exitCode
-        Remove-Item -LiteralPath $PendingReview -Force
+        if ($script:ReviewIncomplete -and $IgnoredStamp) {
+            # The lists from before the session stay, so the next start can compare once more.
+            Write-Warning 'The check runs again at the next start for this project.'
+        } else {
+            Remove-Item -LiteralPath $PendingReview -Force
+            Remove-Item -LiteralPath $IgnoredFile -Force -ErrorAction SilentlyContinue
+        }
     } catch {
         $reviewFailed = $true
         Write-Warning "The check for changed files failed: $_. It runs again at the next start for this project."
     }
 }
+Exit-StartLock
 # -Pause waits only when there is something to read: a printed list, a failed check, or an
 # unusual exit. 0 = the agent exited, 130 = Ctrl+C, 137/143 = stopped (SIGKILL/SIGTERM).
 # Errors before this point stop at the trap above.
 if ($Pause) {
-    if ($script:ReviewListed -or $leftoverChanges.Count -or $reviewFailed -or $exitCode -notin 0, 130, 137, 143) {
+    if ($script:ReviewListed -or $script:ReviewIncomplete -or $leftoverIncomplete -or $leftoverChanges.Count -or $reviewFailed -or $exitCode -notin 0, 130, 137, 143) {
         [void](Read-Host "Session ended (exit code $exitCode). Press Enter to close")
     } else {
         Write-Host "Session ended (exit code $exitCode). This window closes in 5 s."

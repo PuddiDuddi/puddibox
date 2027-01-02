@@ -8,14 +8,15 @@ import * as path from 'path';
 // and exactly that tree is committed.
 
 export interface Snapshot {
+  /** Empty before the first commit. */
   head: string;
   /** Per path what the commit would hold: "mode object", or "deleted". Files without a change are not in it. */
   files: Map<string, string>;
 }
-export interface Commit { id: string; parent: string; paths: string[] }
+export interface Commit { id: string; /** Empty for the first commit. */ parent: string; paths: string[] }
 
 interface Out { code: number; out: string; err: string }
-type Run = (args: string[], opts?: { input?: string; index?: string; ok?: number[] }) => Promise<Out>;
+type Run = (args: string[], opts?: { input?: string | Buffer; index?: string; ok?: number[] }) => Promise<Out>;
 
 /** Calls fn with a git runner and an own folder, which also serves as the empty hooks folder. */
 async function withGit<T>(gitPath: string, project: string, fn: (run: Run, tmp: string) => Promise<T>): Promise<T> {
@@ -54,14 +55,79 @@ async function withGit<T>(gitPath: string, project: string, fn: (run: Run, tmp: 
 const list = (paths: readonly string[]): string => paths.map((p) => p + '\0').join('');
 const FROM_STDIN = ['--pathspec-from-file=-', '--pathspec-file-nul'];
 
-async function take(run: Run, tmp: string, paths: readonly string[]): Promise<Snapshot & { index: string }> {
+/** Whether a path is in the project, but not in its .git, which the agent cannot write. */
+function ofProject(project: string, file: string): boolean {
+  const rel = path.relative(path.resolve(project), file);
+  return !!rel && !path.isAbsolute(rel) && !/^\.\.([\\/]|$)/.test(rel) && !/^\.git([\\/]|$)/i.test(rel);
+}
+/** A path as Git for Windows writes it: "~/x", "/c/x". */
+function gitWord(base: string, word: string): string {
+  let w = word.replace(/^~(?=[\\/])/, () => os.homedir());
+  if (process.platform === 'win32') w = w.replace(/^\/([a-z])(?=\/|$)/i, '$1:');
+  else w = w.replace(/\\/g, '/');
+  return path.resolve(base, w);
+}
+const isFile = (full: string): boolean => { try { return fs.statSync(full).isFile(); } catch { return false; } };
+/** Whether a command of the git settings runs or reads a file of the project. */
+function usesProject(project: string, text: string): boolean {
+  // Filters start in the project folder.
+  const command = text.replace(/\$\(git rev-parse --show-toplevel\)|`git rev-parse --show-toplevel`|\$PWD\b|\$\{PWD\}/g, '.');
+  // The whole path first: it can have spaces.
+  const flat = (x: string): string => (process.platform === 'win32' ? x.replace(/\\+/g, '/').replace(/(^|[\s"'=])\/([a-z])\//gi, '$1$2:/').toLowerCase() : x);
+  const root = flat(path.resolve(project)) + '/';
+  if (flat(command).split(root).slice(1).some((rest) => !/^\.git\//i.test(rest))) return true;
+  return command.split(/[\s;|&()<>]+/).flatMap((w, i) => {
+    const plain = w.replace(/["']/g, '');
+    return plain ? [[plain, i] as const, ...(plain.includes('=') ? [[plain.slice(plain.indexOf('=') + 1), i + 1] as const] : [])] : [];
+  }).some(([w, i]) => {
+    const slash = /[\\/]/.test(w);
+    // The first word without a folder is looked up in PATH.
+    if (!w || (!i && !slash)) return false;
+    const full = gitWord(project, w);
+    if (!ofProject(project, full)) return false;
+    // Also a file that is not there at this moment; but "s/a/b/" of a sed command is no path.
+    const top = path.join(path.resolve(project), path.relative(path.resolve(project), full).split(path.sep)[0]);
+    return slash ? fs.existsSync(top) : isFile(full);
+  });
+}
+/**
+ * "git add" and "git hash-object" run the filter programs of the git settings. One that is in the project, or
+ * is named by a settings file there, is code that the agent can write. Such a settings file is refused also
+ * without a filter: it can name a program for signing.
+ */
+async function refuseOwnFilters(run: Run, project: string): Promise<void> {
+  const raw = (await run(['config', '--list', '--show-origin', '-z'])).out.split('\0');
+  for (let i = 0; i + 1 < raw.length; i += 2) {
+    const at = raw[i + 1].indexOf('\n');
+    const key = at < 0 ? raw[i + 1] : raw[i + 1].slice(0, at), value = at < 0 ? '' : raw[i + 1].slice(at + 1);
+    const origin = raw[i].startsWith('file:') ? gitWord(project, raw[i].slice(5)) : undefined;
+    if (/^filter\..*\.(clean|process|smudge)$/is.test(key) && (usesProject(project, value) || (origin && ofProject(project, origin)))) {
+      throw Error(`Git is set to run a program of this project (${key}). The agent can change it, so the review does not use it. Move the program out of the project.`);
+    }
+    if (/^include(if\..*)?\.path$/is.test(key) && value && ofProject(project, gitWord(origin ? path.dirname(origin) : project, value))) {
+      throw Error(`Git reads settings from a file of this project (${value}). The agent can change it, so the review does not use it. Move the file out of the project.`);
+    }
+  }
+}
+
+/** The last commit; empty on a branch without one, as after `git init`. */
+async function lastCommit(run: Run): Promise<string> {
+  const head = await run(['rev-parse', '--verify', '-q', 'HEAD^{commit}'], { ok: [0, 1] });
+  if (!head.code) return head.out.trim();
+  // A branch that names a commit which git cannot read is damaged, not new.
+  if (!(await run(['rev-parse', '--verify', '-q', 'HEAD'], { ok: [0, 1] })).code) throw Error('Git cannot read the last commit of this repository.');
+  return '';
+}
+
+async function take(run: Run, project: string, tmp: string, paths: readonly string[]): Promise<Snapshot & { index: string }> {
+  await refuseOwnFilters(run, project);
   const index = path.join(tmp, 'index');
-  const head = await run(['rev-parse', '--verify', '-q', 'HEAD^{commit}'], { ok: [0, 1, 128] });
-  if (head.code) throw Error('This repository has no commit yet. Make the first one in Source Control.');
-  const id = head.out.trim();
-  await run(['read-tree', id], { index });
+  const id = await lastCommit(run);
+  await run(['read-tree', id || '--empty'], { index });
   if (paths.length) await run(['add', '-A', ...FROM_STDIN], { index, input: list(paths) });
-  const raw = (await run(['diff-index', '--cached', '--raw', '--no-renames', '--no-abbrev', '-z', id], { index })).out.split('\0');
+  // Before the first commit: compared with the empty tree.
+  const base = id || (await run(['hash-object', '-t', 'tree', '--stdin'])).out.trim();
+  const raw = (await run(['diff-index', '--cached', '--raw', '--no-renames', '--no-abbrev', '-z', base], { index })).out.split('\0');
   const files = new Map<string, string>();
   for (let i = 0; i + 1 < raw.length; i += 2) {
     const [, mode, , object, status] = raw[i].split(' ');
@@ -73,7 +139,7 @@ async function take(run: Run, tmp: string, paths: readonly string[]): Promise<Sn
 /** What a commit of these files would hold now. */
 export function snapshot(gitPath: string, project: string, paths: readonly string[]): Promise<Snapshot> {
   return withGit(gitPath, project, async (run, tmp) => {
-    const { head, files } = await take(run, tmp, paths);
+    const { head, files } = await take(run, project, tmp, paths);
     return { head, files };
   });
 }
@@ -91,13 +157,13 @@ export function commit(gitPath: string, project: string, paths: readonly string[
       throw Error('A merge or rebase is in progress. Finish it in Source Control first.');
     }
     if ((await run(['symbolic-ref', '-q', 'HEAD'], { ok: [0, 1] })).code) throw Error('No branch is checked out. Switch to a branch first.');
-    const now = await take(run, tmp, paths);
+    const now = await take(run, project, tmp, paths);
     if (now.head !== expected.head || differences(now, expected).length) throw Error('The files changed at this moment. Nothing was committed; look at them again.');
     if (!now.files.size) throw Error('These files have no changes to commit.');
     const tree = (await run(['write-tree'], { index: now.index })).out.trim();
     const sign = (await run(['config', '--type=bool', '--get', 'commit.gpgsign'], { ok: [0, 1] })).out.trim() === 'true';
-    const id = (await run(['commit-tree', tree, '-p', now.head, ...(sign ? ['-S'] : []), '-F', '-'], { input: message.trim() + '\n' })).out.trim();
-    await run(['update-ref', '-m', `commit: ${message.split('\n')[0]}`, 'HEAD', id, now.head]);
+    const id = (await run(['commit-tree', tree, ...(now.head ? ['-p', now.head] : []), ...(sign ? ['-S'] : []), '-F', '-'], { input: message.trim() + '\n' })).out.trim();
+    await run(['update-ref', '-m', `commit: ${message.split('\n')[0]}`, 'HEAD', id, now.head || '0'.repeat(id.length)]);
     const done = { id, parent: now.head, paths: [...now.files.keys()] };
     await refresh(run, done.paths);
     return done;
@@ -112,8 +178,17 @@ async function refresh(run: Run, paths: readonly string[]): Promise<void> {
 /** Takes the commit back while it is still the last one. The files stay as they are. */
 export function undoCommit(gitPath: string, project: string, c: Commit): Promise<void> {
   return withGit(gitPath, project, async (run) => {
-    await run(['update-ref', '-m', 'puddibox: undo commit', 'HEAD', c.parent, c.id]);
+    await run(['update-ref', '-m', 'puddibox: undo commit', ...(c.parent ? ['HEAD', c.parent] : ['-d', 'HEAD']), c.id]);
     await refresh(run, c.paths);
+  });
+}
+
+/** The files in the commits made on top of `base` (empty: all commits). None if `head` does not contain `base`. */
+export function committedSince(gitPath: string, project: string, base: string, head: string): Promise<string[]> {
+  return withGit(gitPath, project, async (run) => {
+    if (base && (await run(['merge-base', '--is-ancestor', base, head], { ok: [0, 1] })).code) return [];
+    const args = base ? ['diff-tree', '-r', '--name-only', '--no-renames', '-z', base, head] : ['ls-tree', '-r', '--name-only', '--full-tree', '-z', head];
+    return (await run(args)).out.split('\0').filter(Boolean);
   });
 }
 
@@ -128,7 +203,7 @@ export interface Shown { head: string; /** Per path the object that git would st
  */
 export function identify(gitPath: string, project: string, paths: readonly string[]): Promise<Shown> {
   return withGit(gitPath, project, async (run) => {
-    const head = (await run(['rev-parse', '--verify', '-q', 'HEAD^{commit}'])).out.trim();
+    const head = await lastCommit(run);
     const files = new Map<string, string>();
     const plain: string[] = [];
     for (const p of paths) {
@@ -140,10 +215,21 @@ export function identify(gitPath: string, project: string, paths: readonly strin
       }
     }
     if (plain.length) {
+      await refuseOwnFilters(run, project);
       const ids = (await run(['hash-object', '--stdin-paths'], { input: plain.join('\n') + '\n' })).out.trim().split('\n');
       if (ids.length === plain.length) plain.forEach((p, i) => files.set(p, ids[i].trim()));
     }
     return { head, files };
+  });
+}
+
+/** The objects that git would store for these bytes, so that the answer is about what was shown and not about the file now. */
+export function identifyBytes(gitPath: string, project: string, shown: ReadonlyMap<string, Buffer>): Promise<Map<string, string>> {
+  return withGit(gitPath, project, async (run) => {
+    const files = new Map<string, string>();
+    if (shown.size) await refuseOwnFilters(run, project);
+    for (const [p, input] of shown) files.set(p, (await run(['hash-object', '--stdin', `--path=${p}`], { input })).out.trim());
+    return files;
   });
 }
 

@@ -1,7 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { FileDiff, fileDiff, plainFile, restoreFile } from './fileDiff';
+import { ShownDiff, plainFile, restoreFile, shownDiff } from './fileDiff';
 
 // Uncommitted changes of the project, read from the built-in Git extension. The agent cannot
 // commit (.git is read-only in the sandbox), so its work is always in this list.
@@ -82,9 +82,10 @@ async function entries(project: string): Promise<Entry[] | undefined> {
   return [...byPath.values()].sort((a, b) => a.path.localeCompare(b.path));
 }
 
-/** The last commit as the Git extension knows it. */
-export async function headCommit(project: string): Promise<string> {
-  return (await gitApi())?.repositories.find((r) => sameDir(r.rootUri.fsPath, project))?.state.HEAD?.commit ?? '';
+/** The last commit as the Git extension knows it. Empty before the first one, undefined while it is not known. */
+export async function headCommit(project: string): Promise<string | undefined> {
+  const head = (await gitApi())?.repositories.find((r) => sameDir(r.rootUri.fsPath, project))?.state.HEAD;
+  return head && (head.commit ?? '');
 }
 
 export interface ChangedPath extends FileChange { /** The old name of a renamed file. */ from?: string }
@@ -138,10 +139,12 @@ export async function gitPath(): Promise<string | undefined> {
 
 const relOf = (project: string, uri: vscode.Uri): string => path.relative(project, uri.fsPath).replace(/\\/g, '/');
 
-/** The diff of one changed file for the page. */
-export async function readDiff(project: string, rel: string): Promise<FileDiff | undefined> {
+/** The diff of one changed file for the page, with the bytes that it shows. */
+export async function readDiff(project: string, rel: string): Promise<(ShownDiff & { deleted: boolean }) | undefined> {
   const e = (await entries(project))?.find((x) => x.path === rel);
-  return e && fileDiff(await gitPath(), project, rel, e.kind === 'added' ? undefined : relOf(project, e.original), e.kind === 'deleted');
+  if (!e) return undefined;
+  const deleted = e.kind === 'deleted';
+  return { ...(await shownDiff(await gitPath(), project, rel, e.kind === 'added' ? undefined : relOf(project, e.original), deleted)), deleted };
 }
 
 /** Puts one changed file back to the last commit, after a question. A new file goes to the Recycle Bin. */

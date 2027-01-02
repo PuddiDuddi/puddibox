@@ -20,7 +20,7 @@ export function panel(
   const w = p.webview,
     nonce = randomBytes(16).toString('hex');
   // The queue of the puddibox page is built from the parts that the side bar uses too.
-  const scripts = id === 'images' ? ['shared', 'logic', 'status', 'settings', 'queue', 'session', 'live', script] : [script];
+  const scripts = id === 'images' ? ['shared', 'logic', 'status', 'settings', 'storage', 'queue', 'session', 'live', script] : [script];
   const url = (f: string) => w.asWebviewUri(vscode.Uri.joinPath(media, f));
   w.html = `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-${nonce}'; style-src ${w.cspSource}; img-src blob: data:; connect-src 'none'; frame-src 'none'"><link rel="stylesheet" href="${url('base.css')}"><link rel="stylesheet" href="${url('studio.css')}"></head><body>${body}${scripts.map((f) => `<script nonce="${nonce}" type="module" src="${url(f + '.js')}"></script>`).join('')}</body></html>`;
   return p;

@@ -6,6 +6,7 @@ import { closePreview } from './preview';
 import { registerSessionIndicator } from './sessionIndicator';
 import { createSessionWatcher } from './sessions';
 import { initSessionDomains } from './sessionDomains';
+import { registerToolReminder } from './toolDates';
 import { registerReminder } from './updates';
 import { registerUsage } from './usage';
 
@@ -18,6 +19,7 @@ export function activate(context: vscode.ExtensionContext): void {
   registerCommands(context, watcher);
   registerDock(context, watcher);registerStudio(context,watcher);
   registerReminder(context);
+  registerToolReminder(context);
   void watcher.refresh();
 }
 

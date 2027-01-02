@@ -5,9 +5,13 @@ import * as vscode from 'vscode';
 import { imagesDir } from './agentImage';
 import { DEFAULT_HOME, dataDir, isLocalFolder, writeSettings } from './home';
 import { currentProjectPath, getProjectStatus, launcherPath } from './launcher';
+import { Result, maintenance } from './maintenance';
+import { sessionName } from './names';
 import { setProvider } from './provider';
+import { isStarting } from './starting';
 import { SessionWatcher } from './types';
 import { vhdSize, wslcFile } from './disk';
+import { runWslc } from './wslc';
 import { storagePathOf, withStoragePath } from './wslcStorage';
 
 // The Settings page of the full tab.
@@ -108,8 +112,44 @@ export function settingsPage(ctx: vscode.ExtensionContext, post: (m: object) => 
     if (reload) await vscode.commands.executeCommand('workbench.action.reloadWindow');
   }
 
+  const upkeep = maintenance({
+    dataDir,
+    run: runWslc,
+    async known() {
+      const project = currentProjectPath(), st = await getProjectStatus(project || os.homedir());
+      const agents = [st?.provider, ...(st?.providers ?? []).map((p) => p.id)].filter((a): a is string => typeof a === 'string' && /^[a-z0-9]{1,20}$/.test(a));
+      return { agents: [...new Set(['claude', ...agents])], current: project && st ? { id: st.id, path: project } : undefined };
+    },
+    nameOf: (id, folder) => sessionName(ctx, id, folder),
+    starting: isStarting,
+    stat: (p) => fs.promises.lstat(p),
+    ask: async (title, detail, button) => (await vscode.window.showWarningMessage(title, { modal: true, detail }, button)) === button,
+  });
+  let working = false;
+  /** Runs one action of the Storage page and sends the list as it is after it. */
+  async function keepUp(action?: () => Promise<Result | undefined>): Promise<void> {
+    if (working && action) return;
+    if (action) working = true;
+    let note: Result | undefined;
+    try {
+      note = await action?.();
+    } catch (e) {
+      note = { ok: false, text: e instanceof Error ? e.message : String(e) };
+    } finally {
+      if (action) working = false;
+    }
+    try {
+      post({ type: 'maintenance', ...(await upkeep.overview()), note, done: !!action });
+    } catch (e) {
+      post({ type: 'maintenance', projects: [], volumeError: e instanceof Error ? e.message : String(e), note, done: !!action });
+    }
+  }
+
   async function handle(kind: unknown, arg: any): Promise<void> {
     switch (kind) {
+      case 'maintenance': return keepUp();
+      case 'measure': return keepUp(upkeep.measure);
+      case 'deleteData': return keepUp(() => upkeep.remove(arg));
       case 'load': return send();
       case 'storage': return changeStorage();
       case 'data': return changeData();

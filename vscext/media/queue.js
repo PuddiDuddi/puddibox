@@ -28,7 +28,7 @@ window.pbQueue = (function () {
   page.select = (id, reload) => {
     const t = items().find((x) => x.id === id);
     if (t?.tab) return page.go(t.tab);
-    if (id === 'review' || id === 'left') {
+    if (id === 'review' || id === 'left' || id === 'incomplete') {
       if (reload || stale().length) startOver();
       return page.go('changes');
     }
@@ -60,7 +60,7 @@ window.pbQueue = (function () {
   };
 
   /** What the review draws. The same value again is not drawn, so a selection or a scroll position stays. */
-  page.slice = () => JSON.stringify([page.state?.review, page.state?.alerts, page.state?.session?.mode, page.state?.lastSession]);
+  page.slice = () => JSON.stringify([page.state?.review, page.state?.alerts, page.state?.incomplete, page.state?.session?.mode, page.state?.lastSession]);
 
   // ---- The review -------------------------------------------------------------------------------
 
@@ -68,6 +68,8 @@ window.pbQueue = (function () {
   let diffs = new Map(), loaded = new Map();
   /** Files whose differences are on the way, and those that are asked for next. */
   let waiting = new Set(), next = [];
+  /** Files whose differences were on screen. */
+  let opened = new Set(), openedAll = false;
   let folds = new Map(), sections = new Map();
   let key, draft, comment, outOpen = false, committing = false, needTitle = false;
   /** More files than this start folded. */
@@ -92,6 +94,8 @@ window.pbQueue = (function () {
     diffs = new Map();
     loaded = new Map();
     waiting = new Set();
+    opened = new Set();
+    openedAll = false;
     next = [];
     sections = new Map();
   }
@@ -177,6 +181,7 @@ window.pbQueue = (function () {
   /** One file. It is in the commit unless the user does something about it. */
   function fileBlock(r, f, i) {
     const open = isOpen(f, i), d = diffs.get(f.path), old = f.in && loaded.size && loaded.get(f.path) !== f.stamp;
+    if (open && d) opened.add(f.path);
     const same = JSON.stringify([f.kind, f.in, f.comment, open, !!old]);
     const kept = sections.get(f.path);
     if (kept && kept.same === same && kept.diff === d && !kept.editing && comment?.path !== f.path) return kept.el;
@@ -215,7 +220,7 @@ window.pbQueue = (function () {
       limited('left', list, 6, (x) =>
         h(
           'div.dom',
-          h('span.stack', tail(x.path, 'mono'), h('small', (x.change === 'added' ? 'New. ' : 'Changed. ') + x.reason), x.detail ? h('small.mono', x.detail) : null),
+          h('span.stack', x.path === '.' ? h('span', 'Project folder') : tail(x.path, 'mono'), h('small', (x.change === 'added' ? 'New. ' : 'Changed. ') + x.reason), x.detail ? h('small.mono', x.detail) : null),
           h(
             'div.row',
             button(x.entry === 'file' ? 'Open' : 'Show in Explorer', 'alertShow', x.path, 'link quiet'),
@@ -233,7 +238,8 @@ window.pbQueue = (function () {
     if (!r)
       return column(
         'review',
-        leftPart(s) || h('div.block.done', h('h1', 'No open changes'), h('p.muted', s.session ? 'The next commit proposal of the agent is listed here.' : 'All files are committed.')),
+        pb.incomplete(s),
+        leftPart(s) || h('div.block.done', h('h1', s.incomplete ? 'No other changes found' : 'No open changes'), h('p.muted', s.session ? 'The next commit proposal of the agent is listed here.' : s.incomplete ? 'The check did not see everything.' : 'All files are committed.')),
         skipped(s),
       );
     load();
@@ -261,18 +267,23 @@ window.pbQueue = (function () {
         }
         committing = true;
       }
+      if (kind === 'reviewOpen') openedAll = true;
       review(kind, { id: r.id, title: draft ?? r.title });
     };
     const notes = r.files.filter((f) => f.comment).length + r.lineNotes;
+    const blocks = files.map((f, i) => fileBlock(r, f, i));
+    const unseen = openedAll ? 0 : files.filter((f) => !opened.has(f.path) && !waiting.has(f.path) && !next.includes(f.path)).length + Math.max(0, r.chosen - files.length);
     const hint = needTitle ? h('span.danger.cut', 'The commit needs a title.') : notes && !r.id ? h('span.muted.cut', 'Comments go to the clipboard.') : null;
+    const names = unseen && !needTitle ? h('span.muted.cut', { title: 'Of these files you saw only the name.' }, plural(unseen, 'file') + ' not opened') : null;
     return h(
       'div.review',
       h('div.block.commit.commit-top', h('div.top-row', name, button('Open in editor', go('reviewOpen'), null, 'link quiet', 'All files in one diff of VS Code. Notes can be added to single lines there.')), r.body ? h('p.body.muted', r.body) : null),
       column(
         'review',
+        pb.incomplete(s),
         old.length ? title(plural(old.length, 'file') + ' changed', 'meanwhile', button('Reload', () => page.select('review', true), null, 'primary')) : null,
         leftFirst ? [leftPart(s), title('Uncommitted changes', plural(r.total, 'file'))] : null,
-        files.map((f, i) => fileBlock(r, f, i)),
+        blocks,
         r.total > r.files.length ? h('p.lead.muted', plural(r.total - r.files.length, 'more file') + ' not listed. ' + r.chosen + ' files are in this commit.') : null,
         out.length
           ? [
@@ -290,9 +301,10 @@ window.pbQueue = (function () {
       h(
         'div.foot',
         r.id
-          ? button('Dismiss', go('reviewDismiss'), null, '', 'No commit. The files are not changed.')
-          : s.session || r.later || !s.lastSession ? null : button('Later', () => review('later'), null, '', 'Moves to "Low priority"'),
+          ? dismiss(go('reviewDismiss'))
+          : s.session || r.later || !s.lastSession ? null : later(),
         h('i.grow'),
+        names,
         hint,
         notes ? button((r.id ? 'Send ' : 'Copy ') + plural(notes, 'comment'), go('reviewNotes'), null, 'primary') : null,
         h('button' + (notes ? '' : '.primary'), { type: 'button', disabled: r.chosen ? null : '', onclick: go('reviewCommit') }, 'Commit ' + plural(r.chosen, 'file')),
@@ -338,13 +350,20 @@ window.pbQueue = (function () {
     review: () => button('Review', () => page.select('review'), null, 'primary'),
     left: () => button('Review', () => page.select('left'), null, 'primary'),
   };
+  const dismiss = (fn) => button('Dismiss', fn, null, '', 'No commit. The files are not changed.');
+  const later = () => button('Later', () => review('later'), null, '', 'Moves to "Low priority"');
+  /** On the left of a card. */
+  const REFUSE = {
+    review: (s) => (s.review.id ? dismiss(() => review('reviewDismiss', { id: s.review.id })) : later()),
+  };
   const ABOUT = {
     internet: 'A malicious page could make the agent send project files out. New sessions start with the allowlist again.',
     launcher: 'The agent can change it there. Move it out, or check puddibox.launcherPath.',
   };
   function card(s, t) {
     if (['win', 'site', 'install'].includes(t.id)) return pb.requests(page.questions, t.id);
-    return h('section.req' + (t.level === 3 ? '.calm' : ''), { 'data-item': t.id }, h('b' + (t.level === 2 ? '.danger' : '.warn'), t.title), h('p.big', t.about), ABOUT[t.id] ? h('small.muted', ABOUT[t.id]) : null, ends(null, ACTIONS[t.id]?.()));
+    if (t.id === 'incomplete') return pb.incomplete(s);
+    return h('section.req' + (t.level === 3 ? '.calm' : ''), { 'data-item': t.id }, h('b' + (t.level === 2 ? '.danger' : '.warn'), t.title), h('p.big', t.about), ABOUT[t.id] ? h('small.muted', ABOUT[t.id]) : null, ends(REFUSE[t.id]?.(s), ACTIONS[t.id]?.()));
   }
   page.needs = () => logic.urgent(items()).length;
   page.panel = () => {

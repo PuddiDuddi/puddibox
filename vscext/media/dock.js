@@ -68,6 +68,7 @@
   function card(t) {
     if (['win', 'site', 'install'].includes(t.id)) return pb.requests(questions, t.id);
     if (t.id === 'setup') return setup();
+    if (t.id === 'incomplete') return pb.incomplete(state);
     return h('section.req' + (t.level === 3 ? '.calm' : ''), h('b' + (t.level === 2 ? '.danger' : ''), t.title), h('p', t.about), ends(null, ACTIONS[t.id]?.()));
   }
 

@@ -12,7 +12,11 @@ export interface ProjectStatus {
   id: string;
   containers: { agent: string; apiProxy: string; egressProxy: string };
   network: string;
-  volumes: { config: string; venv: string; uvCache: string };
+  volumes: { config: string; venv: string; uvCache: string; /** One per folder; with the feature 'isolated'. */ isolated?: string[] };
+  /** Folders that the user added to the isolated ones; with the feature 'isolated'. */
+  isolatedExtra?: string[];
+  /** What the next session sees of the .env files; with the feature 'envFiles'. */
+  envFiles?: 'hidden' | 'shown';
   /** For the chosen agent. */
   tokenStored: boolean;
   /** Id of the chosen agent, and all agents in agent/providers. Absent with an older launcher. */
@@ -57,6 +61,8 @@ export interface LastReview {
   exitCode: number;
   /** Files left out, because they are exactly as in the last commit; from newer launchers. */
   committed?: number;
+  /** Why the check was not complete; then "no changes" is not known. Can hold text of the agent. */
+  incomplete?: string;
   changes: ReviewChange[];
 }
 

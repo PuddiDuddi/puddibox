@@ -11,6 +11,7 @@ const MARK = '# puddibox: open internet';
 
 // Root, because squid cannot write its own config. The new config is tested first: squid would
 // exit on a bad one. dst checks the resolved address, so a public name for a private IP is denied.
+// private_dst has a name of its own: squid.conf of newer images defines to_private already, that of older ones does not.
 const OPEN = `set -eu
 cd /etc/squid
 [ -f closed.conf ] || cp squid.conf closed.conf
@@ -19,19 +20,19 @@ cd /etc/squid
   cat <<'EOF'
 ${MARK}
 acl web_ports port 80 443
-acl to_private dst 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/3
-acl to_private dst ::/128 ::1/128 64:ff9b::/96 fc00::/7 fe80::/10 ff00::/8
+acl private_dst dst 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.0.0.0/24 192.168.0.0/16 198.18.0.0/15 224.0.0.0/3
+acl private_dst dst ::/128 ::1/128 64:ff9b::/96 64:ff9b:1::/48 2001::/32 2002::/16 fc00::/7 fe80::/10 ff00::/8
 http_access deny !localnet
 http_access deny manager
 http_access deny !web_ports
 http_access deny CONNECT !SSL_ports
 http_access deny ip_literal
-http_access allow CONNECT allowed_domains
+http_access allow CONNECT allowed_domains !private_dst
 EOF
   # APIs of the agents stay closed, one argument each.
   echo "acl agent_api dstdomain -n $*"
   echo 'http_access deny agent_api'
-  echo 'http_access deny to_private'
+  echo 'http_access deny private_dst'
   echo 'http_access allow all'
 } > open.conf
 squid -k parse -f open.conf >/dev/null 2>&1 || { echo "squid refused the config" >&2; exit 1; }

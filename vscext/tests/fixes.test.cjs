@@ -17,12 +17,13 @@ const commands = {},
   launched = [],
   internet = [],
   posted = [],
-  builds = [];
+  builds = [],
+  warned = [];
 let features = [],
   answer,
   receive,
   project = path.join(home, 'proj');
-let press, page;
+let press, page, launcher = path.join(kit, 'claude-box.ps1');
 const nothing = () => ({ dispose() {} });
 const state = {};
 const ctx = { subscriptions: [], extensionUri: 'ext', globalState: { get: (k, d) => state[k] ?? d, update: async (k, v) => { state[k] = v; } } };
@@ -41,7 +42,7 @@ const vscode = {
   },
   window: {
     showInformationMessage: async () => answer,
-    showWarningMessage: async () => answer,
+    showWarningMessage: async (m) => { warned.push(m); return answer; },
     showErrorMessage: async (m) => { throw Error(m); },
     withProgress: (o, f) => f(),
     onDidCloseTerminal: nothing,
@@ -49,7 +50,7 @@ const vscode = {
     createStatusBarItem: () => ({ show() {}, hide() {}, dispose() {} }),
     createWebviewPanel: () => (page = {
       visible: true,
-      webview: { asWebviewUri: String, onDidReceiveMessage: (f) => (receive = f), postMessage: (m) => posted.push(m) },
+      webview: { cspSource: 'res:', asWebviewUri: String, onDidReceiveMessage: (f) => (receive = f), postMessage: (m) => posted.push(m) },
       onDidDispose: (f) => ((page.gone = f), nothing()),
       onDidChangeViewState: nothing,
       reveal() { page.shown = true; },
@@ -66,7 +67,7 @@ const status = async () => ({
 });
 const stubs = {
   './allowlist': { getExtraDomains: () => [], saveDomains() {}, openAllowlist() {}, registerAllowlist() {}, onDomainsSaved: () => nothing() },
-  './launcher': { currentProjectPath: () => project, getProjectStatus: status, launcherPath: () => path.join(kit, 'claude-box.ps1'), isApiDomain: () => false },
+  './launcher': { currentProjectPath: () => project, getProjectStatus: status, launcherPath: () => launcher, isApiDomain: () => false },
   './terminal': { runLauncher: async (args) => (launched.push(args), {}), buildScriptPath: () => 'build.ps1' },
   './internet': { isInternetOpen: async () => false, setInternet: async (s, open) => void internet.push(open) },
   './dock/view': { refreshDock() {}, isDockVisible: () => false, addScreen: () => () => {}, dockMessage: async () => {} },
@@ -185,4 +186,41 @@ test('the icon closes the page that is in front, shows one that is covered, and 
     answer = undefined;
     finish(1);
   } else assert.fail('the build did not start');
+});
+
+test('a launcher that the agent can write is started only after a question', async () => {
+  const was = launcher, sessions = watcher.sessions.splice(0);
+  const other = path.join(home, 'other');
+  const go = async (what) => {
+    launched.length = warned.length = 0;
+    await commands['puddibox.' + what]();
+    endStart(project);
+    return [launched.length, warned.length];
+  };
+  answer = undefined;
+  assert.deepEqual(await go('start'), [1, 0]);
+  launcher = path.join(project, 'kit', 'claude-box.ps1');
+  for (const what of ['start', 'startBypass', 'continue', 'resume', 'shell']) assert.deepEqual(await go(what), [0, 1], what);
+  assert.match(warned[0], /The agent can modify the launcher/);
+  // Also in the project of another running session.
+  launcher = path.join(other, 'claude-box.ps1');
+  assert.deepEqual(await go('start'), [1, 0]);
+  watcher.sessions.push({ running: true, id: 'other-1', agentContainer: 'claude-other-1', projectPath: other });
+  assert.deepEqual(await go('start'), [0, 1]);
+  answer = 'Start anyway';
+  assert.deepEqual(await go('start'), [1, 1]);
+  answer = undefined;
+  launcher = was;
+  watcher.sessions.splice(0, Infinity, ...sessions);
+});
+
+test('the page runs only its own scripts and connects to nothing', async () => {
+  page = undefined;
+  await commands['puddibox.images']();
+  const html = page.webview.html;
+  const nonce = /script-src 'nonce-([0-9a-f]{32})'/.exec(html)[1];
+  const csp = /Content-Security-Policy" content="([^"]*)"/.exec(html)[1];
+  assert.equal(csp, `default-src 'none'; script-src 'nonce-${nonce}'; style-src res:; img-src blob: data:; connect-src 'none'; frame-src 'none'`);
+  const scripts = html.match(/<script[^>]*>/g);
+  assert.ok(scripts.length > 3 && scripts.every((s) => s.includes(`nonce="${nonce}"`) && s.includes('src="')));
 });

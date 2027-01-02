@@ -2,7 +2,7 @@ import { spawn } from 'child_process';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { ChangedPath, changedPaths, gitPath, headCommit, openReview, readDiff } from './gitChanges';
-import { Commit, Shown, commit, identify, notShown, snapshot, undoCommit } from './gitCommit';
+import { Commit, Shown, commit, committedSince, identify, identifyBytes, notShown, snapshot, undoCommit } from './gitCommit';
 import { currentProjectPath } from './launcher';
 import { Proposal, Remark, checkProposal, readProposal, remarksText, takes } from './proposal';
 import { wslcPath } from './wslc';
@@ -21,6 +21,8 @@ interface Review {
   /** Comments on whole files, from the page. */
   comments: Map<string, string>;
   title?: string;
+  /** The last commit when the proposal came, as far as known. Empty: there was none. */
+  base?: string;
   /** What a commit would have held when each file was shown. */
   seen?: Shown;
 }
@@ -46,6 +48,8 @@ export interface ReviewState {
 /** Files listed in the page. */
 const MAX_FILES = 500;
 const KEY = 'puddibox.commit:';
+/** The `base` of the kept proposal. */
+const BASE = 'puddibox.commitBase:';
 const LATER = 'puddibox.later:';
 const TOOLS = '/usr/local/bin/tools-ctl';
 let ctx: vscode.ExtensionContext;
@@ -102,14 +106,56 @@ function current(): Review | undefined {
   const project = currentProjectPath();
   if (!project) return undefined;
   // For another folder of this window the notes start anew only when it is used.
-  if (review?.project !== project) show(fresh(project, checkProposal(ctx.globalState.get(stored(project)))));
+  if (review?.project !== project) {
+    const next = fresh(project, checkProposal(ctx.globalState.get(stored(project))));
+    const kept = ctx.globalState.get<{ id: string; head: string }>(BASE + project.toLowerCase());
+    if (next.proposal && kept?.id === next.proposal.id) next.base = kept.head;
+    show(next);
+  }
   return review;
 }
 
-async function finish(r: Review): Promise<void> {
-  if (r.proposal) await ctx.globalState.update(stored(r.project), undefined);
+async function drop(r: Review): Promise<void> {
+  if (r.proposal) {
+    await ctx.globalState.update(stored(r.project), undefined);
+    await ctx.globalState.update(BASE + r.project.toLowerCase(), undefined);
+  }
   if (review === r) show(undefined);
+}
+async function finish(r: Review): Promise<void> {
+  await drop(r);
   changed();
+}
+
+async function setBase(r: Review, head: string): Promise<void> {
+  r.base = head;
+  await ctx.globalState.update(BASE + r.project.toLowerCase(), { id: r.proposal?.id, head });
+}
+
+/** Ends a proposal that the user committed elsewhere, for example in Source Control. True when it did. */
+async function committedElsewhere(r: Review, left: number): Promise<boolean> {
+  const p = r.proposal;
+  const head = p && !busy ? await headCommit(r.project) : undefined;
+  if (!p || head === undefined || review !== r || r.base === head) return false;
+  if (r.base === undefined) {
+    await setBase(r, head);
+    return false;
+  }
+  if (left || !head || notes(r).length) return false;
+  try {
+    const files = await committedSince(await need(), r.project, r.base, head);
+    if (busy || review !== r) return false;
+    if (!files.some((f) => takes(p, f))) {
+      // Another branch, for example. Only commits after this one count.
+      await setBase(r, head);
+      return false;
+    }
+  } catch {
+    return false;
+  }
+  void answer(r, 'committed', `${head.slice(0, 8)} (by hand)`);
+  await drop(r);
+  return true;
 }
 
 /** From the poll of the running session: the output of "tools-ctl status". */
@@ -156,10 +202,11 @@ export async function reviewState(project: string, since = ''): Promise<ReviewSt
   const r = current();
   if (!r || r.project !== project) return undefined;
   const { mine, all } = await filesOf(r);
+  if (await committedElsewhere(r, mine.length)) return reviewState(project, since);
   if (!all.length && !r.proposal) return undefined;
   return {
     id: r.proposal?.id ?? '', title: r.title ?? r.proposal?.title ?? '', body: r.proposal?.body ?? '',
-    head: await headCommit(project),
+    head: (await headCommit(project)) ?? '',
     later: !r.proposal && ctx.globalState.get(LATER + project.toLowerCase()) === `at ${since}`,
     total: all.length,
     files: all.slice(0, MAX_FILES).map((f) => ({ kind: f.kind, path: f.path, stamp: f.stamp, in: inReview(r, f.path), comment: r.comments.get(f.path) })),
@@ -179,8 +226,8 @@ export async function reviewLater(since = ''): Promise<void> {
 const names = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string').slice(0, MAX_FILES) : []);
 
 /**
- * The page is about to show these files. First what is there now is noted, then the differences are read,
- * so a change after it is noticed at the commit. `rest`: folded files of the list, of which only the name is shown.
+ * The page is about to show these files. Noted is what was shown: each file is read once, and the bytes of its
+ * differences are the ones that count. `rest`: folded files, of which the page shows only the name and says so.
  */
 export async function loadReview(arg: unknown, reply: (m: object) => void): Promise<void> {
   const r = current();
@@ -190,20 +237,32 @@ export async function loadReview(arg: unknown, reply: (m: object) => void): Prom
   const pick = (v: unknown): ChangedPath[] => { const n = new Set(names(v)); return all.filter((f) => n.has(f.path)); };
   const shown = pick(a.show), rest = pick(a.rest);
   const paths = gitPaths([...shown, ...rest]);
+  let now: Shown | undefined;
   try {
-    if (paths.length) {
-      const now = await identify(await need(), r.project, paths);
-      if (!r.seen || r.seen.head !== now.head) r.seen = { head: now.head, files: new Map() };
-      for (const p of paths) {
-        const v = now.files.get(p);
-        if (v === undefined) r.seen.files.delete(p);
-        else r.seen.files.set(p, v);
-      }
-    }
+    if (paths.length) now = await identify(await need(), r.project, paths);
   } catch { /* the commit says why it is not possible */ }
+  const diffs = new Map<string, Awaited<ReturnType<typeof readDiff>>>();
+  for (const f of shown) diffs.set(f.path, await readDiff(r.project, f.path));
+  if (now) {
+    for (const [p, d] of diffs) {
+      // Without the text (binary, too large) the page says so, and what was there before counts.
+      if (!d) now.files.delete(p);
+      else if (d.deleted) now.files.set(p, 'deleted');
+      else if (d.data) now.files.delete(p);
+    }
+    try {
+      const bytes = new Map([...diffs].flatMap(([p, d]) => (d?.data ? [[p, d.data] as const] : [])));
+      for (const [p, v] of await identifyBytes(await need(), r.project, bytes)) now.files.set(p, v);
+    } catch { /* not in the list, so the commit asks */ }
+    if (!r.seen || r.seen.head !== now.head) r.seen = { head: now.head, files: new Map() };
+    for (const p of paths) {
+      const v = now.files.get(p);
+      if (v === undefined) r.seen.files.delete(p);
+      else r.seen.files.set(p, v);
+    }
+  }
   for (const f of shown) {
-    const diff = await readDiff(r.project, f.path);
-    reply({ type: 'diff', id: a.id, path: f.path, stamp: f.stamp, diff: diff ?? { status: 'missing', note: 'This file has no changes any more.', lines: [], more: 0 } });
+    reply({ type: 'diff', id: a.id, path: f.path, stamp: f.stamp, diff: diffs.get(f.path)?.diff ?? { status: 'missing', note: 'This file has no changes any more.', lines: [], more: 0 } });
   }
   reply({ type: 'loaded', id: a.id, asked: names(a.show) });
 }
@@ -233,9 +292,12 @@ async function open(r: Review): Promise<void> {
   const { mine } = await filesOf(r);
   if (!mine.length) throw Error(EMPTY);
   noteLines();
-  // First what is there now: a change after it is noticed at the commit.
-  r.seen = await identify(await need(), r.project, gitPaths(mine));
+  // VS Code reads the files itself. Only what is the same before and after counts as shown.
+  const git = await need(), paths = gitPaths(mine);
+  const before = await identify(git, r.project, paths);
   await openReview(r.project, mine.map((f) => f.path), `Review: ${r.title || r.proposal?.title || path.basename(r.project)}`);
+  const after = await identify(git, r.project, paths);
+  r.seen = { head: before.head, files: new Map([...before.files].filter(([p, v]) => after.files.get(p) === v)) };
   changed();
 }
 
@@ -282,6 +344,8 @@ async function accept(r: Review): Promise<void> {
 async function restore(r: Review): Promise<void> {
   if (r.proposal) await ctx.globalState.update(stored(r.project), r.proposal);
   r.seen = undefined;
+  // The Git extension can still report the commit that was undone.
+  r.base = undefined;
   if (currentProjectPath() === r.project && !review?.proposal) show(r);
   changed();
 }

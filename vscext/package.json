@@ -2,7 +2,7 @@
   "name": "puddibox",
   "displayName": "puddibox",
   "description": "AI coding agents in isolated containers: sessions in a dock, subscription usage in the status bar",
-  "version": "0.22.0",
+  "version": "0.25.0",
   "publisher": "local",
   "license": "MIT",
   "repository": {
@@ -334,7 +334,7 @@
   "scripts": {
     "compile": "tsc -p tsconfig.json && node bundle.cjs",
     "watch": "tsc -watch -p tsconfig.json",
-    "package": "npx --yes @vscode/vsce package",
+    "package": "vsce package",
     "test": "npm run compile && node --test tests/*.test.cjs",
     "vscode:prepublish": "npm run compile"
   },
@@ -343,6 +343,7 @@
     "@types/node": "^20.0.0",
     "@types/vscode": "^1.85.0",
     "@types/yauzl": "^3.4.0",
+    "@vscode/vsce": "3.9.2",
     "esbuild": "^0.28.2",
     "prettier": "^3.10.3",
     "typescript": "^5.3.0",

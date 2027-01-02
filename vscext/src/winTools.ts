@@ -84,7 +84,7 @@ export function windowsTools(post: (m: object) => void, enabled: boolean) {
         .some((folder) => path.isAbsolute(folder) && fs.existsSync(path.join(folder, 'winget.exe')))
     )
       post({ type: 'missingWinget' });
-    post({ type: 'tools', tools, files, enabled });
+    post({ type: 'tools', tools, files, enabled, checkedAt: data?.checkedAt });
   }
   function clearTransfer() {
     const tmp = transfer;
@@ -98,7 +98,7 @@ export function windowsTools(post: (m: object) => void, enabled: boolean) {
       case 'updates':
         if (enabled) {
           const data = await invoke('Updates');
-          post({ type: 'updates', items: data.updates });
+          post({ type: 'updates', items: data.updates, checkedAt: data.checkedAt });
         }
         return;
       case 'search': {

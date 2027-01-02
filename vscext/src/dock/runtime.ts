@@ -322,6 +322,11 @@ export function runtime(
       if (id === key) await answerDomain(q, action === 'siteNo' ? 'refused' : error ? 'failed' : 'allowed');
       return;
     }
+    if (action === 'dismissFailure') {
+      failure = '';
+      publish();
+      return;
+    }
     if (!canInstall || busy) return;
     if (action === 'rootShell') {
       await runLauncher(['-Path', project, '-RootShell'], 'Sandbox · Root shell');

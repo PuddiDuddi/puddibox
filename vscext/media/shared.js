@@ -109,6 +109,8 @@ window.pb = (function () {
       ),
     );
   }
+  /** The check after a session did not see everything. */
+  const incomplete = (s) => s.incomplete ? h('section.req', h('b.danger', 'Check not complete'), h('p.reason', s.incomplete), h('small.muted', 'Files that the agent changed may not be listed. Check the project before you run anything from it on Windows.'), ends(null, button('Dismiss', 'alertOk', '?incomplete'))) : null;
   /** A row of the queue. */
   const todoRow = (t, on, click) =>
     h(
@@ -183,7 +185,7 @@ window.pb = (function () {
           ends(button('Deny', 'refusePkg', install.token), button('Root shell (internet)', 'pkgShell', install.token), button('Install', 'installPkg', install.token, 'primary')),
         ),
       );
-    if (failure) out.push(h('section.req', h('b.danger', 'Installation failed'), h('pre', failure), ends(null, button('Root shell (internet)', 'retryShell'))));
+    if (failure) out.push(h('section.req', h('b.danger', 'Installation failed'), h('pre', failure), ends(button('Dismiss', 'dismissFailure'), button('Root shell (internet)', 'retryShell'))));
     return out;
   }
   /** Requests in a space of their own, while the queue is not on screen. */
@@ -410,7 +412,7 @@ window.pb = (function () {
 
   return Object.assign(pb, {
     setWidth, grip, dragging,
-    h, button, picker, limited, head, block, tail, kv, plural, imageName, mine, title, ends, statusLine, todoRow, otherRow, mainButton,
+    h, button, picker, limited, head, block, tail, kv, plural, imageName, mine, title, ends, incomplete, statusLine, todoRow, otherRow, mainButton,
     commandsText, summary, requests, requestSpace, frames, screens: () => ({ live, shots }), shotName, screenBlock, tick, webBlock,
     menu, moreMenu, STEPS, currentStep, stepList, stepDetail, stepAction,
   });

@@ -70,20 +70,58 @@ function Stop-WtWinget($Result, [string]$Id) {
 
 # ---- Index of the tools from winget --------------------------------------------------------------
 
+# A date of the index as ISO text in UTC, or $null. Newer PowerShell versions read such text as a date.
+function Get-WtDate($Value) {
+    if ($Value -is [DateTime]) { return $Value.ToUniversalTime().ToString('o') }
+    $d = [DateTimeOffset]::MinValue
+    if ($Value -isnot [string] -or -not [DateTimeOffset]::TryParse($Value, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$d)) { return $null }
+    return $d.UtcDateTime.ToString('o')
+}
+function Get-WtNow { return [DateTime]::UtcNow.ToString('o') }
+
+# CheckedAt: the last check for updates. installedAt of a tool: when this version was added; older launchers
+# called it addedAt. $null when it is not known.
 function Read-WtIndex($T) {
-    $r = @{ Tools = @(); Old = @() }
+    $r = @{ Tools = @(); Old = @(); CheckedAt = $null }
     if (-not (Test-Path -LiteralPath $T.Index)) { return $r }
     try { $j = [IO.File]::ReadAllText($T.Index) | ConvertFrom-Json } catch { Stop-Wt 'failed' "Cannot read $($T.Index)." }
-    $r.Tools = @($j.tools | Where-Object { $_ })
+    $r.Tools = @($j.tools | Where-Object { $_ } | ForEach-Object {
+        $at = Get-WtDate $_.installedAt
+        if (-not $at) { $at = Get-WtDate $_.addedAt }
+        $_ | Select-Object -Property * -ExcludeProperty addedAt, installedAt | Add-Member -NotePropertyName installedAt -NotePropertyValue $at -PassThru
+    })
+    $r.CheckedAt = Get-WtDate $j.checkedAt
     $r.Old = @($j.old | Where-Object { $_ })
     return $r
 }
 
 function Write-WtIndex($T, $Index) {
-    $json = [ordered]@{ schema = 1; tools = @($Index.Tools); old = @($Index.Old) } | ConvertTo-Json -Depth 6
+    $json = [ordered]@{ schema = 1; checkedAt = $Index.CheckedAt; tools = @($Index.Tools); old = @($Index.Old) } | ConvertTo-Json -Depth 6
     $tmp = "$($T.Index).tmp"
     [IO.File]::WriteAllText($tmp, $json)
     if (Test-Path -LiteralPath $T.Index) { [IO.File]::Replace($tmp, $T.Index, [NullString]::Value) } else { [IO.File]::Move($tmp, $T.Index) }
+}
+
+# One process at a time changes the index. Returns $null when another one still works after the wait.
+function Enter-WtLock([int]$WaitMs) {
+    $mutex = New-Object Threading.Mutex($false, 'Local\puddibox-wintools')
+    try { $mine = $mutex.WaitOne($WaitMs) } catch [Threading.AbandonedMutexException] { $mine = $true }
+    if ($mine) { return $mutex }
+    $mutex.Dispose()
+    return $null
+}
+function Exit-WtLock($Mutex) { if ($Mutex) { $Mutex.ReleaseMutex(); $Mutex.Dispose() } }
+
+# Notes a check for updates. The result of the check counts more than the date, so nothing here stops it.
+function Save-WtCheck($T) {
+    $lock = $null
+    try {
+        $lock = Enter-WtLock 5000
+        if (-not $lock) { return }
+        $index = Read-WtIndex $T
+        $index.CheckedAt = Get-WtNow
+        Write-WtIndex $T $index
+    } catch { } finally { Exit-WtLock $lock }
 }
 
 # When wsb exists but does not answer, a sandbox may be running.
@@ -342,7 +380,7 @@ function Add-Wt($T, [string]$Id) {
     Move-WtEntry $ready $dest
     $tool = [ordered]@{
         id = $Id; name = $(if ($m.Name) { $m.Name } else { $info.name }); version = $m.Version; publisher = $m.Publisher
-        kind = $info.kind; path = $rel; bin = @($bin); install = $run; needs = @($m.Needs); addedAt = (Get-Date).ToUniversalTime().ToString('o')
+        kind = $info.kind; path = $rel; bin = @($bin); install = $run; needs = @($m.Needs); installedAt = (Get-WtNow)
     }
     $index.Old = @(@($index.Old | Where-Object { $_ -ne $rel }) + @($have | Where-Object { $_ -and $_.path -ne $rel } | ForEach-Object { $_.path }))
     $index.Tools = @(@($index.Tools | Where-Object { $_.id -ne $Id }) + @([pscustomobject]$tool))
@@ -373,15 +411,13 @@ function Get-WtLocal($T, $Index) {
 # Entry point. Returns the exit code.
 function Invoke-WinTools([string]$Root, [string]$Action, [string]$ToolId, [string]$Query) {
     $T = New-WtConfig $Root
-    $mutex = $null
-    $mine = $false
+    $lock = $null
     try {
         [void][IO.Directory]::CreateDirectory((Split-Path $T.Index -Parent))
         if ($Action -in 'Add', 'Remove') {
             if ($ToolId -notmatch $script:WtIdRe) { Stop-Wt 'not-found' 'Not a winget package id.' }
-            $mutex = New-Object Threading.Mutex($false, 'Local\puddibox-wintools')
-            try { $mine = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $mine = $true }
-            if (-not $mine) { Stop-Wt 'busy' 'Another tool is being added or removed.' }
+            $lock = Enter-WtLock 0
+            if (-not $lock) { Stop-Wt 'busy' 'Another tool is being added or removed.' }
         }
         $r = [ordered]@{ type = 'result' }
         switch ($Action) {
@@ -389,20 +425,28 @@ function Invoke-WinTools([string]$Root, [string]$Action, [string]$ToolId, [strin
             'Info'   { $r.package = Get-WtInfo $ToolId }
             'List'   {
                 $i = Read-WtIndex $T
-                $r.tools = @($i.Tools); $r.local = Get-WtLocal $T $i
+                $r.tools = @($i.Tools); $r.checkedAt = $i.CheckedAt; $r.local = Get-WtLocal $T $i
             }
             'Updates' {
                 $failed = @()
-                $r.updates = @(foreach ($t in (Read-WtIndex $T).Tools) {
+                $known = 0
+                # A package that is gone from winget stays so. After any other error the check counts as not done.
+                $complete = $true
+                $r.updates = @(foreach ($tool in (Read-WtIndex $T).Tools) {
+                    # Not $t: that is $T, which is still needed below.
                     # One package that winget no longer knows must not hide the others.
-                    try { $n = (Get-WtInfo $t.id).version } catch {
+                    try { $n = (Get-WtInfo $tool.id).version } catch {
                         if ($_.Exception.Message -like 'wt:no-winget*') { throw }
-                        $failed += $t.id
+                        if ($_.Exception.Message -notlike 'wt:not-found*') { $complete = $false }
+                        $failed += $tool.id
                         continue
                     }
-                    if ($n -and $n -ne $t.version) { [ordered]@{ id = $t.id; version = $t.version; newVersion = $n } }
+                    $known++
+                    if ($n -and $n -ne $tool.version) { [ordered]@{ id = $tool.id; version = $tool.version; newVersion = $n } }
                 })
                 $r.failed = @($failed)
+                if ($known -and $complete) { Save-WtCheck $T }
+                $r.checkedAt = (Read-WtIndex $T).CheckedAt
             }
             'Add'    { $x = Add-Wt $T $ToolId; $r.changed = $x.changed; $r.tool = $x.tool }
             'Remove' { Remove-Wt $T $ToolId; $r.removed = $ToolId }
@@ -415,7 +459,7 @@ function Invoke-WinTools([string]$Root, [string]$Action, [string]$ToolId, [strin
         Write-WtLine ([ordered]@{ type = 'error'; code = $code; text = $text })
         return 1
     } finally {
-        if ($mine -and $Action -eq 'Add') { try { Remove-WsbEntry $T.Staging } catch { } }
-        if ($mutex) { if ($mine) { $mutex.ReleaseMutex() }; $mutex.Dispose() }
+        if ($lock -and $Action -eq 'Add') { try { Remove-WsbEntry $T.Staging } catch { } }
+        Exit-WtLock $lock
     }
 }

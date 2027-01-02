@@ -1,7 +1,7 @@
 // The settings that the side bar and the Settings page both show. Loaded after shared.js.
 window.pbSettings = (function () {
   'use strict';
-  const { h, head, block, button, picker } = pb;
+  const { h, head, block, button, picker, plural } = pb;
   /** `send` is set by the script that uses the parts; it goes to src/settings.ts. */
   const parts = { send: () => {} };
   const setting = (kind, arg) => parts.send(kind, arg);
@@ -67,18 +67,37 @@ window.pbSettings = (function () {
     venv: ['Python environment', 'The Linux .venv of this project.'],
     uvCache: ['uv cache', 'Downloaded Python packages of this project.'],
   };
-  function thisProject(v, denied) {
+  /** The folders that the sandbox keeps apart from Windows, and what deletes them. */
+  function dependencies(d) {
+    if (!d) return '';
+    return field(
+      'Dependencies',
+      [
+        'Packages and build output of the sandbox stay between sessions, also a bad package. ',
+        d.folders ? plural(d.folders, 'folder') + ' besides .venv.' : '',
+        d.extra.length ? [h('br'), 'Added for this project: ', h('code', d.extra.join(', '))] : '',
+      ],
+      d.state === 'idle' ? btn('Reset dependencies…', () => pb.act('resetDependencies'), 'link danger') : h('span.muted', d.state === 'busy' ? 'in use' : 'Resetting…'),
+    );
+  }
+  /** `page`: on the puddibox page, where Storage has the volumes. */
+  function thisProject(v, denied, page) {
     if (!v?.project) return [];
     return [
       head('This project: ' + v.project.name),
       h(
         'div.fields',
         field('Name', 'Shown for this project and in window titles.', h('span.cut', v.project.name), btn('Rename…', () => pb.act('rename'))),
+        v.envFiles
+          ? field('.env files', 'Hidden from the next session on, so that the agent does not read them by accident. Keep real secrets outside the project.',
+              v.envFiles === 'saving' ? h('span.muted', 'Saving…') : picker('.env files', v.envFiles === 'shown' ? 'show' : 'hide', [['hide', 'Hidden'], ['show', 'Visible']], (x) => pb.act('envFiles', x)))
+          : '',
         v.windowsSandbox ? h('div.wsb', windows(v, true, denied), h('p.hint', 'Applies to the next session.')) : '',
-        v.volumes.map((x) =>
+        page ? '' : v.volumes.map((x) =>
           field(VOLUMES[x.kind][0], [VOLUMES[x.kind][1], ' ', h('code', x.name)],
             x.removable ? btn('Delete…', () => pb.act('removeVolume', x.kind), 'link danger') : h('span.muted', 'in use')),
         ),
+        page ? '' : dependencies(v.dependencies),
       ),
     ];
   }

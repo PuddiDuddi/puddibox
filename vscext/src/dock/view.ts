@@ -11,7 +11,9 @@ import { sessionDomains, setSessionDomains } from '../sessionDomains';
 import { currentProjectPath, getProjectStatus, onDidRefreshStatus } from '../launcher';
 import { SessionWatcher } from '../types';
 import { removeLeftProxies } from '../sessions';
+import { resetDependencies, setEnvFiles } from '../projectOptions';
 import { REVIEW_ACTIONS, ReviewAction, act as reviewAct, editReview, loadReview, registerReview, reviewLater } from '../review';
+import { refusal } from '../maintenance';
 import { runWslc } from '../wslc';
 import { markChecked } from '../reviewState';
 import { runLauncher, sessionTerminal } from '../terminal';
@@ -21,7 +23,8 @@ import { onKeyChange } from '../keys';
 import { settingsPage } from '../settings';
 import { renameSession, sessionName } from '../names';
 import { setProvider } from '../provider';
-import { VOLUME_KINDS, VolumeKind, buildDockState, changePath, entryKind, getShownReview, invalidateImages, isRootGit, wsbLogPath } from './data';
+import { isStarting } from '../starting';
+import { VOLUME_KINDS, VolumeKind, buildDockState, changePath, entryKind, getShownReview, invalidateImages, isPlainPath, isRootGit, wsbLogPath } from './data';
 
 export const DOCK_VIEW_ID = 'puddibox.dock';
 
@@ -38,7 +41,7 @@ const VOLUME_LOSS: Record<VolumeKind, string> = {
 type Action =
   | 'start' | 'startBypass' | 'continue' | 'resume' | 'undo' | 'allowDomain' | 'allowSession' | 'closeDomain' | 'openItem' | 'shell' | 'stop' | 'stopOther' | 'removeProxies' | 'openOther' | 'rename' | 'setProvider' | 'refresh' | 'showTerminal'
   | 'setToken' | 'removeToken' | 'rebuildImages' | 'updateImages' | 'editAllowlist' | 'editImage' | 'newImage' | 'preview' | 'openBrowser' | 'removeVolume'
-  | 'alertShow' | 'alertDelete' | 'alertOk' | 'reviewChanges' | 'openChange' | 'openScm' | 'openSettings' | 'setWsbMode' | 'setAgentImage' | 'setInternet' | 'openWsbLog' | 'testWsb';
+  | 'alertShow' | 'alertDelete' | 'alertOk' | 'reviewChanges' | 'openChange' | 'openScm' | 'openSettings' | 'setWsbMode' | 'setAgentImage' | 'setInternet' | 'openWsbLog' | 'testWsb' | 'envFiles' | 'resetDependencies';
 
 const SIMPLE: Partial<Record<Action, string>> = {
   start: 'puddibox.start',
@@ -128,7 +131,7 @@ export function registerDock(ctx: vscode.ExtensionContext, watcher: SessionWatch
     if (m.type === 'review') return onReview(m.kind, m.arg, reply);
     if (m.type !== 'action' || typeof m.action !== 'string') return;
     const action = m.action as Action;
-    const arg = typeof m.arg === 'string' ? m.arg.slice(0, 2048) : undefined;
+    const arg = typeof m.arg === 'string' ? m.arg.slice(0, 40000) : undefined;
     if(m.action==='setup'||m.action==='images'||m.action==='createImage'||m.action==='winTools'||m.action==='network'){await vscode.commands.executeCommand('puddibox.images',m.action);return}
  if(m.action==='policy'&&arg&&['Ask','Always','Off'].includes(arg)){
  const project=currentProjectPath();if(project&&(await getProjectStatus(project))?.features?.includes('windowsSandboxAsk')){
@@ -205,6 +208,20 @@ export function registerDock(ctx: vscode.ExtensionContext, watcher: SessionWatch
       case 'removeVolume':
         if (arg && (VOLUME_KINDS as readonly string[]).includes(arg)) await removeVolume(arg as VolumeKind, watcher);
         return;
+      case 'envFiles': {
+        const project = currentProjectPath();
+        if (!project || (arg !== 'show' && arg !== 'hide')) return;
+        const error = await setEnvFiles(project, arg, () => void push(false));
+        if (error) void vscode.window.showErrorMessage(`puddibox: the setting was not changed: ${error}`);
+        return;
+      }
+      case 'resetDependencies': {
+        const project = currentProjectPath();
+        if (!project) return;
+        const error = await resetDependencies(project, watcher, () => void push(false));
+        if (error) void vscode.window.showErrorMessage(`puddibox: the dependencies were not all reset: ${error}`);
+        return;
+      }
       case 'alertShow':
         if (arg) await alertShow(arg);
         return;
@@ -441,7 +458,8 @@ function findAlert(rel: string): { change: string; full: string; detail: string 
   const s = getShownReview();
   if (!s) return undefined;
   const c = s.changes.find((x) => x.path.replace(/\\/g, '/') === rel);
-  const full = c && changePath(s.project, c.path);
+  // A finding about files directly in the project folder is ".". It can be shown, never deleted.
+  const full = c && (rel === '.' ? path.resolve(s.project) : changePath(s.project, c.path));
   return c && full ? { change: c.change, full, detail: c.detail } : undefined;
 }
 
@@ -449,6 +467,15 @@ function findAlert(rel: string): { change: string; full: string; detail: string 
 async function alertShow(rel: string): Promise<void> {
   const a = findAlert(rel);
   if (!a) return;
+  const project = getShownReview()?.project ?? '';
+  if (rel !== '.' && !isPlainPath(project, rel)) {
+    // Windows would open another path. The nearest folder that it reads right is shown instead.
+    let dir = path.dirname(rel);
+    while (dir !== '.' && !isPlainPath(project, dir)) dir = path.dirname(dir);
+    void vscode.window.showInformationMessage('puddibox: Explorer cannot open this name. The folder above it is shown.');
+    await vscode.commands.executeCommand('revealFileInOS', vscode.Uri.file(path.resolve(project, dir)));
+    return;
+  }
   const kind = entryKind(a.full);
   const uri = vscode.Uri.file(a.full);
   if (kind === 'file') {
@@ -471,10 +498,10 @@ async function alertShow(rel: string): Promise<void> {
 /** Deletes a new file, folder or link that the agent created. Never follows a link. */
 async function alertDelete(rel: string): Promise<boolean> {
   const a = findAlert(rel);
-  if (!a || a.change !== 'added' || isRootGit(rel)) return false;
+  if (!a || a.change !== 'added' || rel === '.' || isRootGit(rel) || !isPlainPath(getShownReview()?.project ?? '', rel)) return false;
   const kind = entryKind(a.full);
   if (kind === 'missing') return true;
-  const what = kind === 'dir' ? 'folder (with everything in it)' : kind === 'link' ? 'link (not its target)' : 'file';
+  const what = kind === 'dir' ? 'folder with everything in it, also what you added since' : kind === 'link' ? 'link (not its target)' : 'file';
   const ok = await vscode.window.showWarningMessage(`Delete ${rel}?`, { modal: true, detail: `This deletes the ${what}. The agent created it in a session.` }, 'Delete');
   if (ok !== 'Delete') return false;
   try {
@@ -510,17 +537,20 @@ async function removeVolume(kind: VolumeKind, watcher: SessionWatcher): Promise<
     return;
   }
   const name = st.volumes[kind];
-  if (watcher.sessions.some((s) => s.running && s.id === st.id)) {
-    void vscode.window.showWarningMessage('puddibox: stop the running session of this project first.');
-    refreshDock(true);
-    return;
-  }
+  // Asked again after the question: a session can start meanwhile.
+  const refused = async (): Promise<boolean> => {
+    const why = isStarting(project) ? 'a session is starting' : await refusal(runWslc, st.id);
+    if (why) void vscode.window.showWarningMessage(`puddibox: nothing was deleted, ${why}.`);
+    if (why) refreshDock(true);
+    return !!why;
+  };
+  if (await refused()) return;
   const ok = await vscode.window.showWarningMessage(
     `Remove volume ${name}?`,
     { modal: true, detail: `This deletes ${VOLUME_LOSS[kind]}. It cannot be undone.` },
     'Remove'
   );
-  if (ok !== 'Remove') return;
+  if (ok !== 'Remove' || (await refused())) return;
   const r = await runWslc(['volume', 'rm', name], { timeoutMs: 30000 });
   if (r.code !== 0) {
     void vscode.window.showErrorMessage(`puddibox: wslc volume rm failed: ${(r.stderr || r.stdout).trim()}`);

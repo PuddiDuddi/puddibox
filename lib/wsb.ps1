@@ -517,6 +517,13 @@ function Copy-WsbFolder([hashtable]$Cfg, [hashtable]$Shared, [string]$HostDir, [
     return $null
 }
 
+# What is not copied to C:\work: the volumes, and the environment files that the agent does not see either.
+# Only plain names: the text goes into a command line. This stops reading by accident. C:\project still has them.
+function Get-WsbCopyOptions([hashtable]$Cfg) {
+    $names = @($Cfg.HiddenEnv | Where-Object { $_ } | ForEach-Object { $_.Split('/')[-1].ToLowerInvariant() } | Where-Object { $_ -match '^[\w.-]+$' } | Sort-Object -Unique)
+    return '/XD .venv node_modules' + $(if ($names) { " /XF $($names -join ' ')" } else { '' })
+}
+
 function Invoke-WsbRequestItem([hashtable]$Cfg, [hashtable]$Shared, [System.IO.FileSystemInfo]$Item) {
     $m = [regex]::Match($Item.Name, '^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.json$', 'None')
     if (-not $m.Success) {
@@ -553,7 +560,7 @@ function Invoke-WsbRequestItem([hashtable]$Cfg, [hashtable]$Shared, [System.IO.F
     }
     if ($v.Sync -or -not $Shared.Synced) {
         # The first run always syncs: C:\work does not exist yet.
-        $err = Copy-WsbFolder $Cfg $Shared $Cfg.Project 'C:\work' '/XD .venv node_modules' "$id.sync.log" $v.TimeoutSec
+        $err = Copy-WsbFolder $Cfg $Shared $Cfg.Project 'C:\work' (Get-WsbCopyOptions $Cfg) "$id.sync.log" $v.TimeoutSec
         if ($err) { & $fail "sync failed: $err"; return }
         $Shared.Synced = $true
     }

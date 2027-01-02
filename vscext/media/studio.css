@@ -1650,6 +1650,13 @@ input[type='checkbox'] {
     gap: 2px 12px;
   }
 }
+/* Too narrow for the title, the captions and the columns: the name matters more than the count. */
+@container page (max-width: 420px) {
+  .caps,
+  .r.domain > .num {
+    display: none;
+  }
+}
 @media (max-width: 760px) {
   #studio {
     flex-direction: column;
@@ -1705,5 +1712,136 @@ input[type='checkbox'] {
 @media (prefers-reduced-motion: reduce) {
   .sw > i {
     transition: none;
+  }
+}
+/* Storage. The columns have fixed widths, so the bars and sizes of all rows line up. */
+.disk {
+  padding: 4px 0 8px;
+}
+.disk-bar {
+  display: flex;
+  height: 10px;
+  border-radius: 5px;
+  overflow: hidden;
+  background: var(--raised);
+}
+.disk-bar > .own,
+.disk-key > .own::before {
+  background: var(--accent);
+}
+.disk-bar > .other,
+.disk-key > .other::before {
+  background: var(--edge);
+}
+.disk-key {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 20px;
+  margin-top: 10px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.disk-key b {
+  color: var(--text);
+}
+.disk-key > span::before {
+  content: '';
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 7px;
+  border-radius: 2px;
+  background: var(--raised);
+  box-shadow: 0 0 0 1px var(--edge);
+}
+.proj.open {
+  padding-bottom: 8px;
+}
+.r.store > .unfold,
+.theme-vscode .r.store > .unfold {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 0;
+  background: none;
+  color: var(--text);
+  text-align: left;
+}
+.unfold > .chev {
+  flex: 0 0 12px;
+  color: var(--muted);
+  font-style: normal;
+}
+.unfold > .nm {
+  flex: 1;
+  min-width: 0;
+  font-weight: 600;
+}
+.unfold small {
+  font-weight: 400;
+}
+.parts-of > .r.part {
+  min-height: 42px;
+  padding-left: 30px;
+}
+.parts-of > .path {
+  display: flex;
+  padding: 0 0 4px 20px;
+}
+.parts-of > .rest {
+  margin-left: 20px;
+}
+.meter {
+  flex: 0 0 110px;
+  height: 6px;
+  border-radius: 3px;
+  overflow: hidden;
+}
+.meter > i {
+  display: block;
+  height: 100%;
+  border-radius: 3px;
+  background: var(--accent);
+}
+.part > .meter > i {
+  opacity: 0.55;
+}
+.r.store > .amount {
+  flex: 0 0 56px;
+  text-align: right;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.r.store > .end {
+  flex: 0 0 150px;
+  text-align: right;
+  white-space: nowrap;
+}
+.store button.quiet:hover:enabled,
+h2 > button.quiet:hover:enabled {
+  color: var(--danger);
+}
+.store button.quiet {
+  margin-right: -4px;
+}
+/* After the rules for narrow pages above, because it changes the same rows. */
+@container page (max-width: 560px) {
+  .r.store {
+    flex-wrap: nowrap;
+    gap: 8px;
+  }
+  .r.store > .meter {
+    display: none;
+  }
+  .r.store > .nm {
+    flex: 1 1 0;
+  }
+  .r.store > .amount {
+    flex-basis: auto;
+  }
+  .r.store > .end {
+    flex-basis: auto;
   }
 }

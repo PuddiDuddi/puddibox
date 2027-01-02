@@ -296,6 +296,38 @@ class Server(unittest.TestCase):
         self.assertNotIn("foreign", headers.values())
         self.assertEqual(headers["Accept-Encoding"], "identity")
 
+    def raw(self, data, close=True):
+        import socket
+        server = claude.ThreadingHTTPServer(("127.0.0.1", 0), claude.Handler)
+        threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
+        Upstream.sent = []
+        try:
+            with mock.patch.object(claude.http.client, "HTTPSConnection", Upstream), socket.create_connection(server.server_address, 10) as s:
+                s.sendall(data)
+                if close:
+                    s.shutdown(socket.SHUT_WR)
+                answer = b""
+                while part := s.recv(4096):
+                    answer += part
+            return answer.split(b"\r\n")[0].decode(), len(Upstream.sent)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_sizes_that_cannot_be_trusted(self):
+        for length, status in (("-1", "413"), ("x", "413"), (str(claude.MAX_BODY + 1), "413"), ("50", "400")):
+            answer, sent = self.raw(f"POST /v1/messages HTTP/1.1\r\nContent-Length: {length}\r\n\r\n{{}}".encode())
+            self.assertIn(f" {status} ", answer, length)
+            self.assertEqual(sent, 0, length)
+        answer, sent = self.raw(b"POST /v1/messages HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+        self.assertIn(" 411 ", answer)
+        self.assertEqual(sent, 0)
+
+    def test_an_idle_connection_ends(self):
+        self.assertTrue(0 < claude.Handler.timeout <= 120)
+        with mock.patch.object(claude.Handler, "timeout", 0.2):
+            self.assertEqual(self.raw(b"POST /v1/messages HTTP/1.1\r\n", close=False), ("", 0))
+
     def test_allowed_web_tools_pass_unchanged(self):
         self.assertEqual(self.call(load("claude", True), "POST", "/v1/messages", self.web), 200)
         self.assertEqual(Upstream.sent[0][2], self.web.encode())

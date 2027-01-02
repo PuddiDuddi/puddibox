@@ -30,3 +30,10 @@ test('tests, docs and lock files come last', () => {
   assert.deepEqual(logic.inCommit(r).map((f) => f.path), ['z.ts', 'docs/a.md', 'package-lock.json', 'src/x.test.ts']);
   assert.deepEqual(logic.outside(r).map((f) => f.path), ['a.ts']);
 });
+
+test('a check that was not complete is urgent, with its reason', () => {
+  const s = S({ lastSession: { when: 'now' }, incomplete: 'too many files' });
+  assert.deepEqual(ids(s), ['incomplete2']);
+  assert.equal(logic.todo(s)[0].about, 'too many files');
+  assert.equal(logic.status(s).needs, 1);
+});

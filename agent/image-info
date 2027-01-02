@@ -3,6 +3,10 @@
 # build and keeps the result for the Images page of the VS Code extension.
 # Nothing is listed by hand: a program is reported only if it is here, with its own version.
 set -u
+# The start checks of entrypoint.sh. The launcher refuses an image with a lower number ($NeedChecks in
+# claude-box.ps1), because that image would not notice a missing volume. Raise both when a check is added.
+#   2  ISOLATED_DIRS, HOOK_DIRS, HIDDEN_ENV_FILES
+checks=3
 share=/usr/local/share/puddibox
 
 # name|command|arguments that print the version
@@ -56,6 +60,7 @@ browsers() {
 lines() { jq -Rsc 'split("\n") | map(select(. != ""))' "$1" 2>/dev/null || echo '[]'; }
 
 jq -nc \
+  --argjson checks "$checks" \
   --arg os "$(. /etc/os-release; echo "Debian $(cat /etc/debian_version 2>/dev/null || echo "$VERSION_ID")")" \
   --argjson agents "$(jq -Rsc 'split("\n") | map(select(. != "") | split("=") | {id: .[0], version: .[1]})' $share/agents)" \
   --argjson display "$(gui-ctl status 2>/dev/null | jq -c '.supported == true' || echo false)" \
@@ -65,5 +70,5 @@ jq -nc \
   --argjson programs "$(lines $share/added-programs)" \
   --argjson basePackages "$(lines $share/base-packages)" \
   --argjson basePrograms "$(lines $share/base-programs)" \
-  '{schema: 1, $os, $agents, $display, $languages, $tools, added: {$packages, $programs},
+  '{schema: 1, $checks, $os, $agents, $display, $languages, $tools, added: {$packages, $programs},
     base: {packages: $basePackages, programs: $basePrograms}}'

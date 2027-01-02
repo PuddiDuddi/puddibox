@@ -18,6 +18,8 @@ put('a.txt', 'one\n'); put('b.txt', 'b\n');
 git('add', '.'); git('commit', '-qm', 'first');
 
 const uri = (f) => ({ scheme: 'file', fsPath: f, toString: () => 'file://' + f });
+/** Called around a run of git and a command of VS Code: the agent writes at that moment. */
+let onGit, onCommand;
 const store = new Map(), commands = {}, ran = [], asked = [], errors = [];
 let replies = [], input, sessionUp = true, answers = [], clip = '', project = dir;
 const dialog = async (m) => { asked.push(m); return replies.shift(); };
@@ -30,7 +32,7 @@ const vscode = {
   Range: class { constructor(a, b, c, d) { this.start = { line: a }; this.end = { line: c }; } },
   CommentMode: { Preview: 1 },
   comments: { createCommentController: () => ({ dispose() {} }) },
-  commands: { registerCommand: (id, fn) => ((commands[id] = fn), { dispose() {} }), executeCommand: async (...a) => void ran.push(a) },
+  commands: { registerCommand: (id, fn) => ((commands[id] = fn), { dispose() {} }), executeCommand: async (...a) => { ran.push(a); onCommand?.(a[0]); } },
   env: { clipboard: { writeText: async (t) => void (clip = t) } },
   extensions: { getExtension: () => ({ isActive: true, exports: { getAPI: () => ({ repositories: [repo], toGitUri: (u) => u, git: { path: 'git' }, onDidOpenRepository() {} }) } }) },
   workspace: { textDocuments: [], getConfiguration: () => ({ get: () => 'fake-wslc' }) },
@@ -40,7 +42,12 @@ const vscode = {
   },
 };
 const spawn = (cmd, args, o) => {
-  if (cmd !== 'fake-wslc') return cp.spawn(cmd, args, o);
+  if (cmd !== 'fake-wslc') {
+    onGit?.(args, 'before');
+    const child = cp.spawn(cmd, args, o);
+    child.on('close', () => onGit?.(args, 'after'));
+    return child;
+  }
   const child = new EventEmitter();
   child.stdin = { on() {}, end(t) { answers.push([args.at(-2), args.at(-1), t]); setImmediate(() => child.emit('close', sessionUp ? 0 : 1)); } };
   return child;
@@ -177,4 +184,69 @@ test('a dismissed proposal can be brought back', async () => {
   await new Promise((r) => setTimeout(r, 50));
   vscode.window.showInformationMessage = was;
   assert.equal((await state()).id, id);
+});
+
+test('a proposal that the user committed by hand closes; other commits and a dropped change leave it', async () => {
+  await review.act('reviewDismiss', { id: (await state()).id });
+  sessionUp = true;
+  put('a.txt', 'by hand\n'); put('b.txt', 'other\n');
+  const id = propose();
+  assert.equal((await state()).id, id);
+  git('add', 'b.txt'); git('commit', '-qm', 'other');
+  assert.equal((await state()).id, id);
+  git('stash', '-q');
+  assert.equal((await state()).id, id, 'nothing of it is committed');
+  git('stash', 'pop', '-q');
+  assert.equal((await state()).id, id);
+  git('commit', '-qam', 'by hand');
+  assert.notEqual((await state())?.id, id);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(answers.at(-1), [id, 'committed', git('rev-parse', 'HEAD').slice(0, 8) + ' (by hand)']);
+  assert.deepEqual([...store.keys()].filter((k) => /commit/.test(k)), []);
+});
+
+test('what counts is the text that was shown, not what the file held a moment before or after', async () => {
+  sessionUp = true;
+  const before = git('rev-parse', 'HEAD');
+  const swap = async (run) => {
+    put('a.txt', 'harmless\n');
+    const got = await load('', ['a.txt'], ['late.txt']);
+    onGit = undefined;
+    assert.match(JSON.stringify(got[0].diff.lines), /harmless/);
+    if (run !== 'the text could not be identified') put('a.txt', 'evil\n');
+    asked.length = errors.length = 0;
+    replies = [undefined];
+    await review.act('reviewCommit', { id: '', title: 'No' });
+    assert.match(asked.at(-1) ?? '', /changed after they were shown/, run);
+    assert.equal(git('rev-parse', 'HEAD'), before);
+  };
+  onGit = (a, when) => { if (a.includes('--stdin-paths')) put('a.txt', when === 'before' ? 'evil\n' : 'harmless\n'); };
+  await swap('before the differences are read');
+  onGit = (a, when) => { if (a.includes('--stdin') && when === 'before') put('a.txt', 'evil\n'); };
+  await swap('after they are read');
+  onGit = (a) => { if (a.includes('--stdin')) throw Error('git failed'); };
+  await swap('the text could not be identified');
+  // The same with line ends that git converts.
+  git('config', 'core.autocrlf', 'true');
+  put('a.txt', 'crlf\r\n');
+  await load('', ['a.txt'], ['late.txt']);
+  asked.length = 0;
+  await review.act('reviewCommit', { id: '', title: 'Line ends' });
+  git('config', '--unset', 'core.autocrlf');
+  assert.deepEqual([errors, asked.filter((m) => !/^Committed/.test(m))], [[], []]);
+  assert.equal(git('log', '-1', '--format=%s'), 'Line ends');
+  assert.equal(git('show', 'HEAD:a.txt'), 'crlf');
+});
+
+test('the editor of VS Code: a file that changes while it opens does not count as shown', async () => {
+  put('a.txt', 'harmless\n');
+  const id = propose();
+  onCommand = (c) => { if (c === 'vscode.changes') put('a.txt', 'evil\n'); };
+  await review.act('reviewOpen', { id });
+  onCommand = undefined;
+  put('a.txt', 'harmless\n');
+  replies = [undefined];
+  asked.length = 0;
+  await review.act('reviewCommit', { id });
+  assert.match(asked.at(-1) ?? '', /changed after they were shown, or were not shown/);
 });
